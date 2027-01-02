@@ -37,6 +37,24 @@
 
 导入成功后，`.build/reference/manifest.csv` 会记录本次输入的文件大小和 SHA-256。启动检查的错误日志在 `.build/temp/`。
 
+### 本机合作测试
+
+默认构建的 Windows 版可以在本机模拟两名角色。每次启动只开一个窗口，默认操作房主。要从队友的视角测试，在命令末尾加 `--seat 1`。每次启动都是独立的一局。
+
+在 `rust-remains.exe` 所在目录打开 PowerShell，运行这条命令就能进工厂。
+
+```powershell
+.\rust-remains.exe --coop-factory
+```
+
+要试战役，把下面两个路径换成普通存档的路径。一命档不能用于双人战役。
+
+```powershell
+.\rust-remains.exe --coop-host .\host.rrsav --coop-guest .\guest.rrsav --coop-export-dir .\exports
+```
+
+战役沿用房主的世界和难度，不占单人存档槽。**关闭窗口前，按 F8 导出当前角色，确认标题栏显示导出成功。** 房主导出本局进度，队友把更新后的角色带回自己的世界。新文件在 `exports/`，原档保留。工厂测试不提供存档导出。
+
 ## 只更新中文
 
 完成一次 Windows 构建后，修改 [zh.csv](../content/lang/zh.csv) 的 `text` 列，保留 `kind`、`id` 和按键占位符。关闭游戏，再运行下面的命令。
