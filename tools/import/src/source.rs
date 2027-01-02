@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const REFERENCE: &[u8] = include_bytes!("../../../original/manifests/steam-27653903.csv");
+const REFERENCE: &[u8] = include_bytes!("../../../original/manifests/steam-27780822.csv");
 
 pub fn resolve(path: &Path) -> Result<PathBuf> {
     for dir in ["", "steamapps/common/Remains", "common/Remains", "Remains"] {

@@ -10,7 +10,7 @@
 ./tools/Build.ps1 'D:\Steam' -CheckOnly
 ```
 
-首次运行时，Cargo 会编译[导入器](import/src/lib.rs)。导入器会按 [Steam 构建 27653903 的清单](../original/manifests/steam-27653903.csv)检查文件，再读取原版数据并核对房间模板。文件内容有变化时会列出差异，缺文件或数据无法解析时会停止。`-CheckOnly` 不更新已导入的资源。
+首次运行时，Cargo 会编译[导入器](import/src/lib.rs)。直接使用 Steam 当前安装的版本即可，无需下载历史版本。导入器以 [Steam 构建 27780822 的文件清单](../original/manifests/steam-27780822.csv)为参考，检查原版文件和房间模板。文件内容有变化时会列出差异，缺文件或数据无法解析时会停止。`-CheckOnly` 不更新已导入的资源。
 
 ## 构建 Windows 版
 

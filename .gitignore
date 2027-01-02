@@ -16,7 +16,7 @@
 /original/*
 !/original/manifests/
 /original/manifests/*
-!/original/manifests/steam-27653903.csv
+!/original/manifests/steam-27780822.csv
 
 # Rust, Cargo and MSVC diagnostics
 /debug/
