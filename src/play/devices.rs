@@ -76,6 +76,13 @@ impl Object {
                 .is_some_and(|d| d.kind != DeviceKind::Charge)
     }
 
+    pub(super) fn lost_base(&self, room: &Room, center: Vec2) -> bool {
+        room.lost_support(
+            center - Vec2::Y * (self.size[1] * 0.5 + 1. / TILE),
+            self.size[0],
+        )
+    }
+
     // A spent or dismantled mount already saves its final interaction and drops.
     // A live rack releases grenades from the end of its authored contents.
     pub(super) fn trap_shots(&self, base: &Object) -> Option<u32> {
@@ -210,8 +217,10 @@ fn hitting_a_triggered_rack_detonates_only_the_grenades_still_mounted() {
     let creatures = world.resource::<CreatureData>();
     let airborne = launched.burst(&data.toss["hgren"]);
     for (source, scale) in [(airborne, 0.25), (*blast, 1.)] {
-        let attack = strike::Attack::new(spent, source.kind, source.effects, data, creatures);
-        assert_eq!(attack.faction_scale(hp), scale);
+        let attack =
+            strike::Attack::against((spent, hp), source.kind, source.effects, data, creatures)
+                .unwrap();
+        assert_eq!(attack.faction_scale(), scale);
         assert!(source.effects.by_rival());
     }
 }
@@ -279,6 +288,21 @@ pub(crate) struct Residents<'w, 's> {
 }
 
 impl Object {
+    // A flying grenade samples its actual position, not a patch of ground.
+    pub(super) fn intercepts_grenade(
+        &self,
+        data: &CreatureData,
+        point: Vec2,
+        faction: i32,
+        (center, size): (Vec2, Vec2),
+        rotation: Option<&Rotation>,
+    ) -> bool {
+        crate::physics::inside_rect(point - center, size, rotation)
+            && self
+                .fuse_profile(data)
+                .is_some_and(|(side, _, _)| side != faction)
+    }
+
     /// Mine.control and PhisBullet.sensor both use the unit's actual faction.
     /// Reprogramming a turret changes its side, not its trap sensitivity.
     pub(crate) fn fuse_profile(&self, data: &CreatureData) -> Option<(i32, u8, f32)> {
@@ -322,8 +346,6 @@ impl Residents<'_, '_> {
             })
     }
 
-    // PhisBullet.sensor tests the actual projectile position, rather
-    // than the larger trigger region of a placed object.
     pub(crate) fn contains_opponent<'a>(
         &self,
         room: &Room,
@@ -332,15 +354,12 @@ impl Residents<'_, '_> {
         mut players: impl Iterator<Item = (&'a Player, &'a Vitals)>,
     ) -> bool {
         if faction != hazards::proximity::PLAYER
-            && players.any(|(actor, stats)| stats.health > 0. && actor.rect(room).contains(point))
+            && players.any(|(actor, stats)| stats.active() && actor.rect(room).contains(point))
         {
             return true;
         }
         self.triggers(room, |obj, center, size, rotation| {
-            crate::physics::inside_rect(point - center, size, rotation)
-                && obj
-                    .fuse_profile(&self.data)
-                    .is_some_and(|(side, _, _)| side != faction)
+            obj.intercepts_grenade(&self.data, point, faction, (center, size), rotation)
         })
     }
 
@@ -539,6 +558,13 @@ pub(super) fn trigger_payload(obj: &mut Object) -> bool {
     true
 }
 
+pub(super) enum SpentDevice {
+    Silent,
+    Signal,
+    Blast(burst::Burst),
+    Scrap(Drop),
+}
+
 /// UnitDamager.dropLoot destroys the magazine. Only disarming the mount
 /// recovers its ammunition. A grenade rack detonates its remaining rounds
 /// together, leaving grenades already in flight on their own fuses.
@@ -547,17 +573,24 @@ pub(super) fn spent_device(
     center: Vec2,
     data: &PipData,
     rng: &mut fastrand::Rng,
-) -> (Option<burst::Burst>, Option<Drop>) {
-    if !obj.enabled || obj.broken || obj.device.is_none() {
-        return (None, None);
-    }
+) -> SpentDevice {
+    let Some(device) = obj.device.as_ref().filter(|_| obj.enabled && !obj.broken) else {
+        return SpentDevice::Silent;
+    };
+    // UnitTrigger.die signals only while armed. A fired wire or disarmed
+    // plate can be destroyed without sending the command again.
+    let signal = obj.interactive && device.kind.is_trigger();
     obj.hp = 0.;
     obj.enabled = false;
     obj.opened = false;
     obj.interactive = false;
     obj.sign = false;
+    if signal {
+        obj.revealed = true;
+        return SpentDevice::Signal;
+    }
     if !obj.is_trap_weapon() {
-        return (None, None);
+        return SpentDevice::Silent;
     }
     let (items, _) = obj.take_loot();
     let device = obj.device.as_ref().unwrap();
@@ -572,28 +605,13 @@ pub(super) fn spent_device(
                 Periodic::Rival,
             )
         });
-        (blast, None)
+        blast.map_or(SpentDevice::Silent, SpentDevice::Blast)
     } else {
-        let drop = Drop::spill(crate::room::LootSpec::item(data, "frag", 1), center, rng);
-        (None, Some(drop))
-    }
-}
-
-fn destroy(
-    obj: &mut Object,
-    center: Vec2,
-    commands: &mut Commands,
-    data: &PipData,
-    rng: &mut fastrand::Rng,
-) {
-    let (blast, drop) = spent_device(obj, center, data, rng);
-    #[cfg(feature = "client")]
-    commands.write_message(crate::creature::view::Metal(center));
-    if let Some(blast) = blast {
-        commands.write_message(blast);
-    }
-    if let Some(drop) = drop {
-        commands.spawn(drop);
+        SpentDevice::Scrap(Drop::spill(
+            crate::room::LootSpec::item(data, "frag", 1),
+            center,
+            rng,
+        ))
     }
 }
 
@@ -716,7 +734,7 @@ pub(super) fn step(
     let frames = time.delta_secs() * REFERENCE_HZ;
     let can_trip = players
         .iter()
-        .any(|(&id, _, stats, _)| stats.health > 0. && !out.contact.story.controls(id));
+        .any(|(&id, _, stats, _)| stats.active() && !out.contact.story.controls(id));
     for (prop, pos, hp, mut clock) in &mut devices {
         let index = prop.0;
         let obj = &room.objects[index];
@@ -734,16 +752,12 @@ pub(super) fn step(
             }
             continue;
         }
-        let lost_support = kind == DeviceKind::Noise
-            && room.lost_support(
-                pos.0 - Vec2::Y * (obj.size[1] * 0.5 + 1. / TILE),
-                obj.size[0],
-            );
+        let lost_support = kind == DeviceKind::Noise && obj.lost_base(&room, pos.0);
         let nearest = |room: &Room, area: Option<Rect>| {
             players
                 .iter()
                 .filter(|(id, actor, stats, _)| {
-                    stats.health > 0.
+                    stats.active()
                         && !out.contact.story.controls(**id)
                         && area.is_none_or(|area| {
                             let (middle, size) = actor.bounds(room);
@@ -759,18 +773,26 @@ pub(super) fn step(
         };
         let mut activator = None;
         if !hp.alive() || lost_support {
-            // UnitTrigger.die activates only a still-armed switch. A fired
-            // wire or a disarmed plate can be shot away without a signal.
-            let signal = obj.interactive && kind.is_trigger();
-            destroy(
+            #[cfg(feature = "client")]
+            out.contact
+                .commands
+                .write_message(crate::creature::view::Metal(pos.0));
+            match spent_device(
                 &mut room.objects[index],
                 pos.0,
-                &mut out.contact.commands,
                 &out.contact.data,
-                &mut rolls.0,
-            );
-            if !signal {
-                continue;
+                &mut rolls.rng(),
+            ) {
+                SpentDevice::Silent => continue,
+                SpentDevice::Signal => {}
+                SpentDevice::Blast(blast) => {
+                    out.contact.commands.write_message(blast);
+                    continue;
+                }
+                SpentDevice::Scrap(drop) => {
+                    out.contact.commands.spawn(drop);
+                    continue;
+                }
             }
         } else if obj.is_trap_weapon() {
             let shot = clock.discharge(
@@ -805,7 +827,6 @@ pub(super) fn step(
         {
             continue;
         }
-        room.objects[index].revealed = true;
         // UnitTrigger.activate returns immediately for spawn. In particular
         // this is not an alarm, nor a command to other devices in its group.
         if room.objects[index].all_action == "spawn" {
@@ -814,7 +835,7 @@ pub(super) fn step(
                 &mut room,
                 &mut journey,
                 &mut out.contact.commands,
-                &mut rolls.0,
+                &mut rolls.rng(),
                 ReserveCall::Report(report.unwrap_or(pos.0)),
             );
             continue;
@@ -838,7 +859,7 @@ pub(super) fn step(
         });
         if active || alarm.is_some() {
             for (_, _, stats, mut focus) in &mut players {
-                if stats.health > 0. {
+                if stats.active() {
                     focus.notify("info/trapActivate");
                 }
             }

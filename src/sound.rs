@@ -16,7 +16,7 @@ use std::{
 #[cfg(feature = "coop")]
 mod client;
 #[cfg(feature = "coop")]
-pub(crate) use client::{collect, install_client, install_room, listen};
+pub(crate) use client::{collect, enqueue, install_client, install_room, listen, sample};
 mod mixer;
 #[cfg(not(target_arch = "wasm32"))]
 mod music_stream;
@@ -63,6 +63,7 @@ pub(crate) struct Music(pub String);
 impl Music {
     pub(crate) fn for_room<'a>(&'a self, journey: &'a Journey) -> &'a str {
         journey
+            .land
             .region
             .music
             .get(&journey.scene.at)

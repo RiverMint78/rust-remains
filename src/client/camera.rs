@@ -3,10 +3,7 @@
 use super::*;
 use crate::{input::ViewButtons, options::Zoom, play::sats::Planner};
 use bevy::{
-    camera::{
-        CameraUpdateSystems, RenderTarget,
-        visibility::{RenderLayers, VisibilitySystems},
-    },
+    camera::{CameraUpdateSystems, RenderTarget, visibility::VisibilitySystems},
     transform::TransformSystems,
     ui::UiSystems,
     window::WindowRef,
@@ -24,10 +21,6 @@ impl GuestView {
     }
 }
 
-pub(crate) fn view_layer(guest: bool) -> RenderLayers {
-    RenderLayers::layer(if guest { 2 } else { 1 })
-}
-
 /// Observation redirects the camera, combat HUD and sight mask only.
 #[derive(Component, Clone, Copy, PartialEq)]
 pub(crate) struct PlayerView {
@@ -39,8 +32,7 @@ pub(crate) struct PlayerView {
 /// Campaign panels and the single speaker mix use the primary view.
 pub(crate) type MainCamera = (With<Camera2d>, Without<GuestView>);
 
-/// Both windows sample the same world sprites. Rasterize once, at the
-/// largest scale needed by a viewer, without rounding their registration.
+/// Rasterize at the current physical scale, keeping subpixel registration.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct WorldViews<'w, 's> {
     views: Query<'w, 's, (&'static ViewOf, &'static Projection), With<Camera2d>>,
@@ -49,18 +41,13 @@ pub(crate) struct WorldViews<'w, 's> {
 
 impl WorldViews<'_, '_> {
     pub(crate) fn density(&self, samples: u32) -> u32 {
-        self.views
-            .iter()
-            .filter_map(|(source, projection)| {
-                let Projection::Orthographic(view) = projection else {
-                    return None;
-                };
-                let dpi = self.windows.get(source.0).ok()?.scale_factor();
-                (view.scale > 0.)
-                    .then(|| (samples as f32 * dpi / (view.scale * TILE)).ceil() as u32)
-            })
-            .max()
-            .unwrap_or(1)
+        let Ok((source, Projection::Orthographic(view))) = self.views.single() else {
+            return 1;
+        };
+        let Ok(window) = self.windows.get(source.0) else {
+            return 1;
+        };
+        ((samples as f32 * window.scale_factor() / (view.scale * TILE)).ceil() as u32)
             .clamp(1, 4 * samples)
     }
 }
@@ -117,10 +104,7 @@ pub(super) fn spawn_camera(
     window: Entity,
     guest: Option<GuestView>,
 ) -> Entity {
-    // Terrain, actors and effects stay on shared layer 0. The sky, border
-    // and exploration mask each cover exactly one viewer's projection.
     commands.entity(window).insert(ViewButtons::default());
-    let layer = view_layer(guest.is_some());
     let mut camera = commands.spawn((
         ViewOf(window),
         Camera2d,
@@ -133,7 +117,6 @@ pub(super) fn spawn_camera(
             operator: Entity::PLACEHOLDER,
             owner: Entity::PLACEHOLDER,
         },
-        layer.clone().with(0),
     ));
     if let Some(guest) = guest {
         camera.insert((guest, RenderTarget::Window(WindowRef::Entity(window))));
@@ -144,7 +127,6 @@ pub(super) fn spawn_camera(
     for edge in [Border::Left, Border::Right, Border::Floor, Border::Ceiling] {
         commands.spawn((
             ViewOf(owner),
-            layer.clone(),
             edge,
             Sprite::from_color(Color::BLACK, Vec2::ONE),
             Visibility::Hidden,
@@ -152,7 +134,6 @@ pub(super) fn spawn_camera(
     }
     commands.spawn((
         ViewOf(owner),
-        layer,
         Sky::default(),
         Sprite::default(),
         Visibility::Hidden,
@@ -224,7 +205,7 @@ fn sky(
     images: Res<Assets<Image>>,
 ) {
     for (owner, mut sky, mut sprite, mut pose, mut visibility) in &mut layers {
-        let Some(backdrop) = journey.region.skies.get(&journey.scene.at) else {
+        let Some(backdrop) = journey.land.region.skies.get(&journey.scene.at) else {
             if !sky.0.is_empty() {
                 sky.0.clear();
                 sprite.image = default();
@@ -668,7 +649,7 @@ fn follow(
 
 #[cfg(feature = "coop")]
 #[test]
-fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
+fn spectating_switches_the_camera_without_transferring_controls() {
     use bevy::ecs::system::RunSystemOnce;
     let mut app = App::new();
     app.add_plugins(CameraPlugin)
@@ -682,7 +663,6 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     let world = app.world_mut();
     world.resource_mut::<crate::options::GameOptions>().zoom = Zoom::Native;
     world.insert_resource(Room::test_grid(48, 25));
-    world.spawn((Window::default(), PrimaryWindow));
     let guest = world
         .spawn((Window::default(), GuestView(PlayerId(1))))
         .id();
@@ -703,29 +683,17 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
             prediction(47.),
         ))
         .id();
-    world.run_schedule(Startup);
-    spawn_camera(&mut world.commands(), guest, Some(GuestView(PlayerId(1))));
+    let other = spawn_camera(&mut world.commands(), guest, Some(GuestView(PlayerId(1))));
     world.flush();
     world.run_system_once(follow).unwrap();
     world.run_system_once(room_borders).unwrap();
-    let (host_x, host_layers) = world
-        .query_filtered::<(&Transform, &RenderLayers), MainCamera>()
-        .single(world)
-        .map(|(t, layers)| (t.translation.x, layers.clone()))
-        .unwrap();
-    let (other, pose, layers) = world
-        .query_filtered::<(Entity, &Transform, &RenderLayers), (With<Camera2d>, With<GuestView>)>()
-        .single(world)
-        .unwrap();
-    assert!(host_x < pose.translation.x);
-    assert!(layers.intersects(&host_layers));
-    assert!(!layers.clone().without(0).intersects(&host_layers));
+    let guest_x = world.get::<Transform>(other).unwrap().translation.x;
     // The spectator sees the host but view commands still belong to the guest.
     world.get_mut::<Tracking>(other).unwrap().target = PlayerId::HOST;
     world.run_system_once(follow).unwrap();
     assert_eq!(world.get::<PlayerView>(other).unwrap().owner, main);
     assert_eq!(world.get::<PlayerView>(other).unwrap().operator, teammate);
-    assert_eq!(world.get::<Transform>(other).unwrap().translation.x, host_x);
+    assert!(world.get::<Transform>(other).unwrap().translation.x < guest_x);
     world.get_mut::<ViewButtons>(guest).unwrap().zooms = 1;
     world.run_system_once(change_zoom).unwrap();
     assert!(world.get::<Focus>(main).unwrap().notices.is_empty());
@@ -740,27 +708,17 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     assert_eq!(spectator.operator, Entity::PLACEHOLDER);
     world.entity_mut(teammate).remove::<Disabled>();
     world.get_mut::<Tracking>(other).unwrap().target = PlayerId(1);
-    world
-        .entity_mut(main)
-        .insert(crate::play::Downed::default());
+    let mut fallen = crate::play::Vitals::new(default());
+    fallen.downed = Some(default());
+    world.entity_mut(main).insert(fallen);
     world.run_system_once(follow).unwrap();
     assert_eq!(world.get::<PlayerView>(other).unwrap().owner, teammate);
-    let (players, transform) = world
-        .query_filtered::<(&PlayerView, &Transform), MainCamera>()
-        .single(world)
-        .unwrap();
-    assert_eq!(players.owner, main);
-    assert_eq!(transform.translation.x, host_x);
-    // Loading a new game replaces the actor while the window survives.
+    // Loading a new game can replace the observed actor.
+    world.get_mut::<Tracking>(other).unwrap().target = PlayerId::HOST;
     world.despawn(main);
     let replacement = world.spawn(Player::new(vec2(1., 1.))).id();
     world.run_system_once(follow).unwrap();
-    let players = world
-        .query_filtered::<&PlayerView, MainCamera>()
-        .single(world)
-        .unwrap();
-    assert_eq!(players.owner, replacement);
-    // Shared vector poses must stay sharp when only the guest zooms in.
+    assert_eq!(world.get::<PlayerView>(other).unwrap().owner, replacement);
     let density = |views: WorldViews| views.density(2);
     let mut projection = world.get_mut::<Projection>(other).unwrap();
     let Projection::Orthographic(view) = &mut *projection else {
@@ -769,9 +727,8 @@ fn second_window_tracks_its_own_actor_and_retires_only_its_layers() {
     view.scale = 0.5 / TILE;
     assert_eq!(world.run_system_once(density).unwrap(), 4);
     world.despawn(guest);
-    assert_eq!(world.run_system_once(density).unwrap(), 2);
     assert!(world.get_entity(other).is_err());
-    assert_eq!(world.query::<&Border>().iter(world).count(), 4);
+    assert_eq!(world.query::<&Border>().iter(world).count(), 0);
 }
 
 #[test]

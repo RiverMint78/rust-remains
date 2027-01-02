@@ -2,7 +2,7 @@
 //! Both worlds build the same hinge at the pivot used by the artwork.
 use super::*;
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 #[relationship(relationship_target = GunBarrel)]
 pub(crate) struct BarrelOf(pub Entity);
 

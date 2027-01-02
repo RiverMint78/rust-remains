@@ -162,7 +162,7 @@ impl Path {
         let room = if *key == journey.scene.at {
             active
         } else {
-            journey.region.rooms.get(key)?
+            journey.land.region.rooms.get(key)?
         };
         let old = self.pos;
         let impact = self.step(room, None, dt * REFERENCE_HZ);
@@ -185,7 +185,7 @@ impl Path {
             ) {
                 *key = next;
                 self.pos = entry;
-                journey.accept_round(next);
+                journey.land.accept_round(next);
             } else {
                 impact?;
             }
@@ -1253,7 +1253,9 @@ pub(super) fn transfer(
         if let Some((to, center)) = item.resolve_exit(&journey, Some(&room), from, dir) {
             let entrance = (first && item.effects.credits_player())
                 .then(|| crate::creature::Pursuit::through(from, center));
-            journey.move_toss(to, item.clone(), hp.copied(), entrance);
+            journey
+                .land
+                .move_toss(to, item.clone(), hp.copied(), entrance);
         } else if !item.spent() {
             continue;
         }

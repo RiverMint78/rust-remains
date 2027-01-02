@@ -43,7 +43,7 @@ pub(super) fn spawn(
         let start = room.objects.len();
         release(
             &mut room,
-            &journey.region.encounters,
+            &journey.land.region.encounters,
             request,
             &data,
             &mut rolls,
@@ -80,7 +80,7 @@ pub(super) fn release(
         let id = match choices {
             [] => request.id,
             [only] => *only,
-            _ => choices[rolls.0.usize(0..choices.len())],
+            _ => choices[rolls.rng().usize(0..choices.len())],
         };
         let mut obj = prototypes[id].clone();
         obj.summoned = true;
@@ -239,13 +239,14 @@ pub(super) fn excavate(
     else {
         return;
     };
+    let mut rng = rolls.rng();
     for tile in tiles {
-        if rolls.0.f32() < chance
+        if rng.f32() < chance
             && !spawn_reinforcement(
                 &mut room,
                 &mut journey,
                 &mut commands,
-                &mut rolls.0,
+                &mut rng,
                 ReserveCall::Report(solo.map_or(tile.0, |player| player.feet)),
             )
         {
@@ -269,7 +270,7 @@ pub(super) fn reinforce(
         &mut room,
         &mut journey,
         &mut commands,
-        &mut rolls.0,
+        &mut rolls.rng(),
         ReserveCall::Alarm,
     );
 }
@@ -293,7 +294,7 @@ pub(crate) fn spawn_reinforcement(
     let index = room.objects.len();
     if !call_reserve(
         room,
-        &journey.region.encounters,
+        &journey.land.region.encounters,
         &mut journey.scene.alert,
         rng,
         call,
@@ -381,6 +382,7 @@ fn reports_and_alicorn_calls_share_the_reserve_but_only_calls_start_a_timer() {
     };
     let (mut journey, _) = Journey::enter(book.build(&run).unwrap(), None).unwrap();
     let mut room = journey
+        .land
         .region
         .rooms
         .values()
@@ -409,7 +411,7 @@ fn reports_and_alicorn_calls_share_the_reserve_but_only_calls_start_a_timer() {
         .unwrap();
     assert!(!gate.accepts_arrival(&room, "alicorn1", 1));
     room.objects
-        .push(journey.region.encounters["alicorn1"].clone());
+        .push(journey.land.region.encounters["alicorn1"].clone());
     assert!(call(&mut room, &mut journey, ReserveCall::Alicorn));
     let id = room.objects.last().unwrap().id.as_str();
     assert!(ALICORNS.contains(&id));

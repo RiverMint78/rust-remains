@@ -197,21 +197,18 @@ pub(in crate::play) fn pit_receipts(
     mut commands: Commands,
     mut receipts: Receipts,
     (data, catalog, mut rolls): (Res<PipData>, Res<Catalog>, ResMut<LootRolls>),
-    #[cfg(feature = "coop")] room: Res<Room>,
+    room: Res<Room>,
     mut players: Recipients,
     fallen: Query<(Entity, &Drop), With<FellIntoPit>>,
 ) {
     for (entity, drop) in &fallen {
-        let (mut collector, recipient) = recover_at(
-            &mut players,
-            #[cfg(feature = "coop")]
-            Pit::Here(&room, drop.center()),
-            #[cfg(feature = "coop")]
+        let (mut collector, recipient) = players.recover_at(
+            Some((&room, drop.center())),
             |id| drop.requested(id),
             (&mut rolls, &data, &catalog),
         );
         receipts.recover_drop(drop, &mut collector, recipient);
-        for mut p in &mut players {
+        for mut p in &mut players.here {
             p.focus.forget(entity);
         }
         commands.entity(entity).despawn();

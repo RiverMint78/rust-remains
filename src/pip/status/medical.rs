@@ -95,7 +95,7 @@ impl Status {
                 });
             }
         }
-        if c.journey.campaign.triggers.contains("pet_phoenix") {
+        if c.journey.campaign.read().triggers.contains("pet_phoenix") {
             let pet = v.pet_stats(Pet::Phoenix);
             self.push(
                 "phoenix",
@@ -114,12 +114,6 @@ impl Status {
             }
         }
     }
-}
-
-pub(in crate::pip) enum Remedy {
-    Health,
-    Mana,
-    Item(Id, Option<Organ>),
 }
 
 impl Row {
@@ -168,47 +162,5 @@ impl Row {
             .map(|(_, count)| count)
             .sum();
         Some((name, count))
-    }
-}
-
-impl ItemEffects<'_, '_> {
-    pub(in crate::pip) fn treat(
-        &mut self,
-        c: &ItemData,
-        remedy: Remedy,
-        (owner, player, bag, stats): (PlayerId, &Player, &mut Inventory, &mut Vitals),
-        focus: &mut Focus,
-    ) {
-        let (group, need, pending) = match remedy {
-            Remedy::Health => (
-                "hp",
-                stats.max_health - stats.health - stats.radiation,
-                stats.healing,
-            ),
-            Remedy::Mana => ("mana", stats.max_magic_health - stats.magic_health, 0.),
-            Remedy::Item(id, target) => {
-                // PipPageStat calls usePotion directly. The inventory's
-                // combat restriction on eating does not apply to this page.
-                let result = stats.consume_at(bag, &c.catalog, &c.data, id, false, target);
-                return self.treatment_feedback(c, id, player, result, focus);
-            }
-        };
-        if need < 1. {
-            if matches!(remedy, Remedy::Health) {
-                focus.notify("info/noHeal");
-                if stats.radiation > 1. {
-                    focus.notify("info/useAntirad");
-                }
-            }
-            return;
-        }
-        if let Some(id) =
-            bag.healing_item(&c.catalog, &c.data, group, need, pending, stats.heal_mult)
-        {
-            let request = c.data.item_use(&c.catalog, id, SelectionSource::Ordinary);
-            self.activate(c, request, (owner, player), bag, stats, focus);
-        } else {
-            focus.notify("info/noSuitablePot");
-        }
     }
 }

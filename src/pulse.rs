@@ -22,6 +22,7 @@ pub(crate) fn dissipates_in_water(kind: u8) -> bool {
 
 /// Source-frame units for short-lived rising streams. Both sides of a
 /// fight sample the same path at the fixed simulation frequency.
+#[derive(Clone)]
 pub(crate) struct Stream {
     lift: f32,
     brake: f32,
@@ -76,6 +77,10 @@ impl Stream {
         self.brake * TILE / 7. - age
     }
 }
+
+#[cfg(feature = "client")]
+#[derive(Resource, Default)]
+pub(crate) struct ObservedPaths(pub Vec<crate::play::ranged::Trajectory>);
 
 /// The same weapon symbol can be in several hands in the same room.
 /// A shot keeps the original mount through its final four-frame afterglow.
@@ -308,8 +313,10 @@ pub struct Emitter {
     pub alph: u8,
 }
 
-#[derive(Resource, Serialize, Deserialize, Default)]
-pub struct PulseData {
+pub type PulseData = crate::content::Table<PulseTable>;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct PulseTable {
     pub frames: Vec<Frame>,
     pub visuals: BTreeMap<String, Visual>,
     pub particles: BTreeMap<String, (Clip, Emitter)>,
@@ -547,7 +554,7 @@ mod view {
                         fade: emitter.alph != 0,
                         fade_in: false,
                         premultiplied_tint,
-                        defeat_frame: None,
+                        after_step: false,
                         age: 0.,
                         spin,
                         layer,
@@ -845,7 +852,8 @@ mod view {
         mut commands: Commands,
         fixed: Res<Time<Fixed>>,
         journey: Res<crate::play::Journey>,
-        shots: Res<crate::play::ranged::Flights>,
+        shots: Option<Res<crate::play::ranged::Flights>>,
+        observed: Option<Res<ObservedPaths>>,
         hostile: Query<&crate::creature::Projectile>,
         data: Res<PulseData>,
         atlas: Res<Atlas>,
@@ -856,7 +864,9 @@ mod view {
             .iter()
             .filter_map(|p| p.visible_path(journey.scene.at));
         let mut slots = sprites.iter_mut();
-        for path in shots.paths().chain(incoming) {
+        let outgoing = shots.iter().flat_map(|shots| shots.paths());
+        let observed = observed.iter().flat_map(|paths| paths.0.iter());
+        for path in outgoing.chain(incoming).chain(observed) {
             let Some(visual) = data.visuals.get(&path.symbol) else {
                 continue;
             };

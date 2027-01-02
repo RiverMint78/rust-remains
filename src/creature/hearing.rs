@@ -1012,7 +1012,7 @@ pub(super) fn alarms(
             return None;
         }
         if stats.rig.robot_guard() || stats.ghoul || stats.raider() || stats.rig == Rig::Alicorn {
-            brain.alarm_guard(target, journey.alicorn_alarm);
+            brain.alarm_guard(target, journey.land.alicorn_alarm);
             return None;
         }
         // Only UnitBat, UnitFish, UnitMonstrik and UnitAnt repeat a

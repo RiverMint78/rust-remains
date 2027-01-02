@@ -710,29 +710,29 @@ fn special_weapon_cache_gives_pristine_upgrades_until_the_set_is_complete() {
     let pools = &pip.loot_pools["bunker"];
     let stats = Vitals::new(pip.physiology);
     let mut bag = Inventory::default();
-    let mut rolls = LootRolls(fastrand::Rng::with_seed(10));
+    let mut rng = fastrand::Rng::with_seed(10);
     let total = pools.groups["specweap"].len();
     for index in 0..=total {
         let mut drops = Vec::new();
-        rolls
-            .search(
-                (index, Vec2::ZERO),
-                (pools.difficulty, 3.),
-                &mut BTreeMap::new(),
-                pip,
-                &stats,
-                Destination::Previous(&mut drops, &mut None),
-            )
-            .open(
-                ContainerPool::Specweap,
-                pools,
-                0,
-                Opener {
-                    stats: &stats,
-                    bag: &bag,
-                    catalog,
-                },
-            );
+        Search::new(
+            &mut rng,
+            (index, Vec2::ZERO),
+            (pools.difficulty, 3.),
+            &mut BTreeMap::new(),
+            pip,
+            &stats,
+            Destination::Previous(&mut drops, &mut None),
+        )
+        .open(
+            ContainerPool::Specweap,
+            pools,
+            0,
+            Opener {
+                stats: &stats,
+                bag: &bag,
+                catalog,
+            },
+        );
         let drop = drops.pop().unwrap();
         assert_eq!(drop.variant, 1);
         if index == total {
@@ -775,23 +775,23 @@ fn loot_limits_restore_only_collected_stacks_and_surviving_rolls() {
     book.origin = LootOrigin::Limited("book".into());
     let discarded = Drop::discarded(spec, Vec2::ZERO, &mut rng);
     let mut loaded = Journey::default();
-    loaded.campaign.book_drops.insert("book".into(), 5);
-    journey::record_limited_pickup(&mut loaded.campaign.triggers, "book");
-    assert!(loaded.campaign.triggers.contains("book"));
-    journey::record_limited_pickup(&mut loaded.campaign.triggers, "book");
-    assert!(!loaded.campaign.triggers.contains("book"));
-    assert_eq!(loaded.campaign.book_drops["book"], 5);
+    loaded.campaign.write().book_drops.insert("book".into(), 5);
+    journey::record_limited_pickup(&mut loaded.campaign.write().triggers, "book");
+    assert!(loaded.campaign.read().triggers.contains("book"));
+    journey::record_limited_pickup(&mut loaded.campaign.write().triggers, "book");
+    assert!(!loaded.campaign.read().triggers.contains("book"));
+    assert_eq!(loaded.campaign.read().book_drops["book"], 5);
     // Two unclaimed books belonged to a discarded map. One remains
     // on the saved floor, and two have been collected.
     let mut floor = [book, discarded];
     floor[1].origin = LootOrigin::Limited("unknown".into());
-    loaded.restore_loot_limits(&pip, &mut floor);
+    loaded.restore_loot_limits(&pip, &mut floor, default());
     assert!(matches!(floor[1].origin, LootOrigin::Ordinary));
     assert_eq!(floor[1].count, 2);
-    assert_eq!(loaded.campaign.book_drops["book"], 3);
+    assert_eq!(loaded.campaign.read().book_drops["book"], 3);
     assert_eq!(loaded.trigger_value("book"), 2);
-    loaded.restore_loot_limits(&pip, &mut []);
-    assert_eq!(loaded.campaign.book_drops["book"], 2);
+    loaded.restore_loot_limits(&pip, &mut [], default());
+    assert_eq!(loaded.campaign.read().book_drops["book"], 2);
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -807,8 +807,9 @@ fn books_share_one_limit_and_restore_without_becoming_discardable() {
     let mut counts = BTreeMap::new();
     {
         let mut commands = world.commands();
-        let mut rolls = LootRolls(fastrand::Rng::with_seed(10));
-        let mut search = rolls.search(
+        let mut rng = fastrand::Rng::with_seed(10);
+        let mut search = Search::new(
+            &mut rng,
             (0, Vec2::splat(5.)),
             (pools.difficulty, 3.),
             &mut counts,
@@ -837,7 +838,7 @@ fn books_share_one_limit_and_restore_without_becoming_discardable() {
         floor.push(restored);
     }
     let mut loaded = Journey::default();
-    loaded.restore_loot_limits(pip, &mut floor);
-    assert_eq!(loaded.campaign.book_drops["book"], 5);
+    loaded.restore_loot_limits(pip, &mut floor, default());
+    assert_eq!(loaded.campaign.read().book_drops["book"], 5);
     assert_eq!(loaded.trigger_value("book"), 0);
 }

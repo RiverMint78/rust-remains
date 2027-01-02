@@ -188,16 +188,17 @@ impl Journal {
         match self.tab {
             Tab::Local => {}
             Tab::Quests => {
+                let campaign = c.journey.campaign.read();
                 for (index, q) in c.data.quests.iter().enumerate() {
-                    if q.active(&c.journey) {
+                    if q.active(&campaign) {
                         self.rows.push(Row {
                             title: c.text(&q.name_key()).to_owned(),
                             icon: q.main.then_some(0),
-                            done: q.done(&c.journey),
+                            done: q.done(&campaign),
                             body: Body::Quest(index),
                         });
                     } else if owner == PlayerId::HOST
-                        && q.bulk_available(&c.room, &c.journey, &c.data, &stats.progress)
+                        && q.bulk_available(&c.room, &campaign, &c.data, &stats.progress)
                     {
                         self.accept_all = true;
                     }
@@ -209,17 +210,15 @@ impl Journal {
             Tab::World => {
                 for (index, land) in c.data.destinations.iter().enumerate() {
                     let id = &land.id;
-                    let visited =
-                        c.journey.at_destination(id, &c.room.region) || c.journey.visited_land(id);
-                    if !visited
-                        && !c
-                            .journey
-                            .campaign
-                            .triggers
-                            .contains(&format!("openland_{id}"))
-                    {
-                        continue;
-                    }
+                    let here = c.journey.at_destination(id, &c.room.region);
+                    let visited = {
+                        let campaign = c.journey.campaign.read();
+                        let visited = here || campaign.visited_land(id);
+                        if !visited && !campaign.triggers.contains(&format!("openland_{id}")) {
+                            continue;
+                        }
+                        visited
+                    };
                     let Some(&area) = c.data.layout.get(&format!("map_{id}")) else {
                         continue;
                     };
@@ -241,7 +240,7 @@ impl Journal {
             }
             Tab::Notes => {
                 let mut others = Vec::new();
-                for id in note_ids(c.story.initial_notes(), &c.journey.campaign.notes) {
+                for id in note_ids(c.story.initial_notes(), &c.journey.campaign.read().notes) {
                     let Some((title, icon)) = c.story.note_heading(id, &stats.name) else {
                         continue;
                     };
@@ -261,9 +260,9 @@ impl Journal {
             }
             Tab::Bestiary => {
                 let entries = &c.data.bestiary;
+                let campaign = c.journey.campaign.read();
                 for (index, entry) in entries.iter().enumerate() {
-                    if let Some(kills) = bestiary_count(entries, index, &c.journey.campaign.defeats)
-                    {
+                    if let Some(kills) = bestiary_count(entries, index, &campaign.defeats) {
                         self.rows.push(Row {
                             title: c.text(&format!("unit/{}", entry.id)).to_owned(),
                             icon: None,

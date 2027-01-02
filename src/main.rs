@@ -157,7 +157,10 @@ fn local_campaign(
         Settings::load(profile)
     };
     let code = lang.unwrap_or(settings.language());
-    let seat = value("--seat")?.map(|id| id.parse()).transpose()?;
+    let seat = value("--seat")?
+        .map(|id| id.parse())
+        .transpose()?
+        .unwrap_or(0);
     let mut app = rust_remains::client::campaign_at(directory, code, !probe, seat, start)?;
     if !probe {
         settings.enable(&mut app, profile);

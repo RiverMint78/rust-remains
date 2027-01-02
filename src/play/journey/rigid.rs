@@ -108,9 +108,9 @@ impl RoomMotion {
         let Some(mut scene) = self.scene.take() else {
             return;
         };
-        if journey.idle_physics.is_none() {
+        if journey.land.idle_physics.is_none() {
             scene.clear();
-            journey.idle_physics = Some(scene);
+            journey.land.idle_physics = Some(scene);
         }
     }
 }
@@ -432,8 +432,9 @@ pub(super) fn advance(
     if dt <= 0. {
         return;
     }
-    let room = journey.region.rooms.get_mut(&key).unwrap();
+    let room = journey.land.region.rooms.get_mut(&key).unwrap();
     let items = journey
+        .land
         .drops
         .get_mut(&key)
         .map_or(&mut [][..], Vec::as_mut_slice);
@@ -443,6 +444,7 @@ pub(super) fn advance(
     let mut scene = simulate.then(|| {
         let mut scene = motion.scene.take().unwrap_or_else(|| {
             let mut scene = journey
+                .land
                 .idle_physics
                 .take()
                 .unwrap_or_else(|| Box::new(Scene::new()));
@@ -463,7 +465,7 @@ pub(super) fn advance(
     let delta = Duration::from_secs_f32(dt);
     world.resource_mut::<Time>().advance_by(delta);
     world.resource_mut::<Time<Fixed>>().advance_by(delta);
-    world.insert_resource(journey.region.rooms.remove(&key).unwrap());
+    world.insert_resource(journey.land.region.rooms.remove(&key).unwrap());
     world.insert_resource(std::mem::take(motion));
     world.run_schedule(FixedUpdate);
     world.run_schedule(FixedPostUpdate);
@@ -475,7 +477,7 @@ pub(super) fn advance(
     {
         motion.hit_wall(&mut room, &hit);
     }
-    journey.region.rooms.insert(key, room);
+    journey.land.region.rooms.insert(key, room);
     for (shot, &entity) in motion
         .projectiles
         .iter_mut()
@@ -547,8 +549,8 @@ fn a_cached_pickup_uses_the_new_impulse_for_its_landing_sound() {
     drop.grounded = false;
     drop.velocity = Vec2::NEG_Y * (10. * SPEED_UNIT);
     let key = [1, 0, 0];
-    journey.region.rooms.insert(key, room);
-    journey.drops.insert(key, vec![drop]);
+    journey.land.region.rooms.insert(key, room);
+    journey.land.drops.insert(key, vec![drop]);
     let active = crate::creature::tests::arena();
     let ear =
         offscreen::Earshot::between(&journey, Some(&active), key, (journey.scene.at, Vec2::ZERO));
@@ -618,6 +620,7 @@ fn offscreen_throw_keeps_its_release_check_and_depth_across_solver_rebuilds() {
     let mut journey = Journey::default();
     let key = [1, 0, 0];
     journey
+        .land
         .region
         .rooms
         .insert(key, scene.world.remove_resource::<Room>().unwrap());
@@ -640,7 +643,10 @@ fn offscreen_throw_keeps_its_release_check_and_depth_across_solver_rebuilds() {
         .get::<crate::physics::Separating>(thrown)
         .unwrap();
     assert_eq!(pairs.0, [scene.slots[&1].0]);
-    assert_eq!(journey.region.rooms[&key].objects[0].raised_rank, Some(0));
+    assert_eq!(
+        journey.land.region.rooms[&key].objects[0].raised_rank,
+        Some(0)
+    );
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -659,17 +665,17 @@ fn breaking_a_snare_releases_its_resting_load_offscreen() {
     room.objects = vec![trap, wood];
     let key = [-1, 0, 0];
     let (mut world, ..) = strike::mortal_target();
-    let mut land = world.resource_mut::<Journey>();
-    land.region.rooms.insert(key, room);
-    let (_, old) = land.wake_room(key);
+    let mut journey = world.resource_mut::<Journey>();
+    journey.land.region.rooms.insert(key, room);
+    let (_, old) = journey.land.wake_room(key);
     old.motion.boxes.insert(1, Falling::placed());
     let mut schedule = offscreen::test_schedule(&mut world);
     for _ in 0..crate::SIMULATION_HZ {
         schedule.run(&mut world);
     }
-    let mut land = world.resource_mut::<Journey>();
-    let y = land.region.rooms[&key].objects[1].center[1];
-    assert!(y > floor + 4. / TILE && land.rooms[&key].motion.scene.is_none());
+    let mut journey = world.resource_mut::<Journey>();
+    let y = journey.land.region.rooms[&key].objects[1].center[1];
+    assert!(y > floor + 4. / TILE && journey.land.rooms[&key].motion.scene.is_none());
 
     // Neither recoil nor a second moving body can wake this room.
     let shot = crate::creature::ResidentRound {
@@ -680,9 +686,9 @@ fn breaking_a_snare_releases_its_resting_load_offscreen() {
         knock: 0.,
         effects: HitEffects::plain().rival(),
     };
-    land.resident_impact(key, 0, shot, None);
+    journey.land.resident_impact(key, 0, shot, None);
     schedule.run(&mut world);
-    let objects = &world.resource::<Journey>().region.rooms[&key].objects;
+    let objects = &world.resource::<Journey>().land.region.rooms[&key].objects;
     assert!(objects[0].broken);
     assert!(objects[1].center[1] < y);
 }
@@ -733,10 +739,10 @@ fn cached_shapes_follow_detachment_and_snare_recoil_without_reviving_broken_jaws
     assert!(scene.world.get::<Falling>(scene.slots[&0].0).is_some());
     old.motion.scene = Some(Box::new(scene));
     let key = [-1, 0, 0];
-    let mut land = world.resource_mut::<Journey>();
-    land.rooms.insert(key, old);
-    land.region.rooms.insert(key, room);
-    land.schedule.touch(key);
+    let mut journey = world.resource_mut::<Journey>();
+    journey.land.rooms.insert(key, old);
+    journey.land.region.rooms.insert(key, room);
+    journey.land.schedule.touch(key);
     world.init_resource::<Messages<ItemTaken>>();
     world.init_resource::<Messages<CameraImpulse>>();
     world
@@ -745,10 +751,10 @@ fn cached_shapes_follow_detachment_and_snare_recoil_without_reviving_broken_jaws
     let mut schedule = Schedule::default();
     schedule.add_systems(offscreen::step);
     schedule.run(&mut world);
-    let land = world.resource::<Journey>();
-    let motion = &land.rooms[&key].motion;
+    let journey = world.resource::<Journey>();
+    let motion = &journey.land.rooms[&key].motion;
     let scene = motion.scene.as_ref().unwrap();
-    let jaws = &land.region.rooms[&key].objects[1];
+    let jaws = &journey.land.region.rooms[&key].objects[1];
     assert!(jaws.opened && jaws.hp == 35.);
     let id = scene.slots[&1].0;
     assert!(scene.world.get::<LinearVelocity>(id).unwrap().x > 0.);

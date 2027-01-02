@@ -9,18 +9,18 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "client")]
-pub use crate::pip::{Trade, WorkAt, craft, spend_points};
+pub use super::{Maintenance, Trade, WorkAt, craft, maintain, spend_points};
 pub(crate) mod local;
 pub use local::local_players;
 mod retention;
+#[cfg(feature = "client")]
+pub(super) use retention::disengage;
+pub(crate) use retention::observing;
+pub(super) use retention::rejoin_observers;
 pub(crate) use retention::watch_finale;
 pub use retention::{cycle_observer, leave, resume, suspend, watch};
-pub(super) use retention::{disengage, rejoin_observers};
 
-/// The one local audio mix. This never selects a target for AI or gameplay.
-#[derive(Clone, Copy, Resource)]
-pub(crate) struct Listening(pub PlayerId);
+pub(crate) use super::Listening;
 
 /// Same floor, actors and spawn rules for interactive play and headless tests.
 pub fn factory(
@@ -32,12 +32,7 @@ pub fn factory(
     Journey::enter(library.build(&run)?, None).map_err(String::from)
 }
 
-/// Session rules do not change factions or the player's single-player save.
-#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Rules {
-    pub friendly_fire: bool,
-    pub shared_sight: bool,
-}
+pub use super::PartyRules as Rules;
 
 pub const GUEST: PlayerId = PlayerId(1);
 pub const MAX_PLAYERS: usize = 32;
@@ -65,7 +60,8 @@ impl Plugin for CoopPlugin {
 /// Install only the additional schedules. The campaign loader supplies the
 /// host and imported characters before the first simulation step.
 pub fn campaign(app: &mut App) {
-    app.init_resource::<journey::active::Rooms>();
+    app.init_resource::<journey::active::Rooms>()
+        .init_resource::<journey::active::CampaignStep>();
     journey::active::install(app);
     install(app);
 }
@@ -91,7 +87,7 @@ pub(super) fn attach(
     (save, mut stats, mut bag): (save::GuestSave, Vitals, Inventory),
 ) -> Result<PlayerId, String> {
     let session = world.resource::<Session>();
-    if session.seats.len() >= MAX_PLAYERS || session.ended {
+    if session.seats.len() >= MAX_PLAYERS || world.resource::<StoryState>().game_over() {
         return Err("no free seat".into());
     }
     let host = session.seats[0].unwrap();
@@ -121,7 +117,11 @@ pub(super) fn attach(
     // manual export) can run before the next fixed vision update.
     world.run_system_cached(vision::start).unwrap();
     world.resource_mut::<Session>().seats.push(Some(entity));
-    world.resource_mut::<journey::active::Rooms>().add_seat();
+    world
+        .resource_mut::<journey::active::Rooms>()
+        .for_each_local(&mut |room| {
+            room.resource_mut::<Session>().seats.push(None);
+        });
     if world.get::<Client>(host).is_some() {
         local::connect(world);
     }
@@ -134,18 +134,22 @@ pub fn position_party(world: &mut World) -> Result<usize, String> {
 }
 
 fn install(app: &mut App) {
-    sats::install(app);
     loot::install(app);
     app.init_resource::<Rules>()
         .add_systems(
             FixedUpdate,
-            apply
-                .in_set(crate::input::ReadButtons)
+            (
+                apply.in_set(crate::input::ReadButtons),
+                sats::streamed
+                    .after(crate::input::ReadButtons)
+                    .before(health::compulsion),
+            )
                 .in_set(ApplyControls),
         )
         .add_systems(
             FixedLast,
-            finish_step
+            (vision::share.after(vision::update), finish_step)
+                .chain()
                 .after(RoomTransition)
                 .run_if(resource_exists::<Session>),
         );
@@ -161,33 +165,34 @@ pub(super) fn install_room(app: &mut App, players: usize) {
     local::install(app);
 }
 
+/// Shared by every occupied room and camp. A suspended seat has no entity
+/// in any room and keeps its own body here until it returns.
+#[derive(Default)]
+pub(crate) struct Party {
+    away: BTreeMap<PlayerId, retention::Away>,
+    pub(super) host_keys: Vec<crate::catalog::Id>,
+    pub(crate) host_barter: f32,
+    pub(super) guest_travel: Vec<(PlayerId, String, LandEntry)>,
+    pub(super) switches: Vec<(Arc<crate::story::RoomScript>, StoryCommand)>,
+}
+
+/// Only room-local handles and prediction state. These stay with the solver.
 #[derive(Resource, Default)]
 pub(crate) struct Session {
     // Vacancies stay vacant. Projectiles and sleeping rooms retain PlayerIds.
     pub(super) seats: Vec<Option<Entity>>,
-    away: BTreeMap<PlayerId, retention::Away>,
     pub(super) visit: RoomVisit,
     pub(super) tick: u64,
-    ended: bool,
     collision: Option<Arc<Room>>,
 }
 
 impl Session {
-    pub(super) fn inherit(&mut self, previous: &mut Self) {
-        self.away = std::mem::take(&mut previous.away);
-        self.ended = previous.ended;
-    }
-
     pub(crate) fn entity(&self, id: PlayerId) -> Option<Entity> {
         self.seats.get(id.0 as usize).copied().flatten()
     }
 
     pub(super) fn present(&self, id: PlayerId) -> bool {
         self.entity(id).is_some()
-    }
-
-    fn controls(&self, id: PlayerId) -> bool {
-        (id.0 as usize) < self.seats.len() && !self.away.contains_key(&id)
     }
 }
 
@@ -255,6 +260,8 @@ fn join(
 /// Advance the simulation by one fixed step after startup. A crossing
 /// can change the current World, so keep seat IDs rather than ECS handles.
 pub fn advance(app: &mut App) {
+    #[cfg(feature = "client")]
+    save::travel::change_map(app.world_mut());
     app.update();
     journey::active::handover(app.world_mut());
 }
@@ -300,26 +307,70 @@ pub(super) struct Inbox {
 }
 
 #[cfg(feature = "client")]
-pub(crate) use journey::{
-    active::{Rooms, find_room},
-    offscreen::Earshot,
-};
+pub(crate) use journey::{active::Rooms, offscreen::Earshot};
 
-#[cfg(feature = "client")]
-pub(crate) fn view_visit(room: &World, owner: PlayerId) -> Option<(PlayerId, RoomVisit)> {
-    let game = room.resource::<Session>();
-    let actor = game.entity(owner)?;
-    Some((owner, room.get::<Inbox>(actor)?.visit))
+/// Routing keys stay on the authority. A room visit owns the scene; the
+/// observed actor's visit scopes input even when returning to a live room.
+pub type RoomId = (bevy::ecs::world::WorldId, u64);
+
+pub(crate) fn room_id(world: &World) -> RoomId {
+    (world.id(), world.resource::<RoomVisit>().0)
 }
 
-/// Visit the room shown to this player, including when spectating.
-pub(crate) fn observe<T>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub room: RoomId,
+    pub target: PlayerId,
+    visit: RoomVisit,
+}
+
+// Looking up one actor does not need a region or any of the campaign assets.
+pub(super) fn locate(world: &mut World, id: PlayerId) -> Option<(&mut World, Entity)> {
+    let room = journey::active::find_room(world, |r| r.resource::<Session>().present(id))?;
+    let actor = room.resource::<Session>().entity(id)?;
+    Some((room, actor))
+}
+
+pub(crate) fn player_component<C: Component<Mutability = bevy::ecs::component::Mutable>>(
     world: &mut World,
     id: PlayerId,
-    run: impl FnOnce(&mut World) -> T,
-) -> Option<T> {
-    let owner = world.resource::<Session>().observing(id);
-    journey::active::for_seat(world, owner, run)
+) -> Option<Mut<'_, C>> {
+    let (room, actor) = locate(world, id)?;
+    room.get_mut(actor)
+}
+
+pub fn route(world: &mut World, seat: PlayerId) -> Option<Route> {
+    let target = observing(world, seat);
+    let (room, actor) = locate(world, target)?;
+    Some(Route {
+        room: room_id(room),
+        target,
+        visit: room.get::<Inbox>(actor)?.visit,
+    })
+}
+
+/// Read the seats without switching the active room.
+/// Each map keeps the geometry of its other occupied rooms in the region.
+#[cfg(feature = "client")]
+pub(crate) fn party_members(
+    world: &World,
+    mut visit: impl FnMut(PlayerId, &Player, &Vitals, &Room, crate::room::RoomKey),
+) {
+    let mut collect = |local: &World, room: &Room, at| {
+        for &seat in local.resource::<Session>().seats.iter().flatten() {
+            let (&id, player, stats) = local
+                .entity(seat)
+                .components::<(&PlayerId, &Player, &Vitals)>();
+            visit(id, player, stats, room, at);
+        }
+    };
+    for land in std::iter::once(world).chain(world.resource::<Rooms>().camps.values()) {
+        let map = land.resource::<Journey>();
+        collect(land, land.resource(), map.scene.at);
+        for (&at, other) in &land.resource::<Rooms>().live {
+            collect(other, &map.land.region.rooms[&at], at);
+        }
+    }
 }
 
 /// Execute an authority action beside the player, even when their room is
@@ -329,9 +380,6 @@ pub fn with_player<T>(
     id: PlayerId,
     run: impl FnOnce(&mut World, Entity) -> T,
 ) -> Option<T> {
-    if !world.resource::<Session>().controls(id) {
-        return None;
-    }
     journey::active::for_seat(world, id, |room| {
         let entity = room.resource::<Session>().seats[id.0 as usize].unwrap();
         run(room, entity)
@@ -339,8 +387,7 @@ pub fn with_player<T>(
 }
 
 pub fn submit(world: &mut World, seat: PlayerId, cmd: &Command) -> bool {
-    world.resource::<Session>().controls(seat)
-        && journey::active::inbox(world, seat).is_some_and(|mut inbox| inbox.accept(cmd))
+    player_component::<Inbox>(world, seat).is_some_and(|mut inbox| inbox.accept(cmd))
 }
 
 impl Inbox {
@@ -454,7 +501,7 @@ fn apply(
         inbox.advance();
         pointer.0 = inbox.last.cursor;
         inbox.last.apply(&mut input);
-        if stats.health <= 0.
+        if !stats.active()
             || client.is_some_and(Client::inspecting)
             || story.for_actor(id).is_some_and(StoryState::input_blocked)
         {
@@ -466,11 +513,9 @@ fn apply(
 fn finish_step(
     mut game: ResMut<Session>,
     visit: Res<RoomVisit>,
-    story: Res<StoryState>,
     mut players: Query<(&PlayerId, &mut Inbox, &mut Surfaces)>,
 ) {
     game.tick += 1;
-    game.ended = story.game_over();
     if game.visit != *visit {
         game.visit = *visit;
         game.collision = None;
@@ -559,15 +604,31 @@ impl Snapshot {
 
 /// Sample after FixedLast. No snapshot work runs in solo play.
 pub fn snapshot(world: &mut World) -> Arc<Snapshot> {
-    world.run_system_cached(capture).unwrap()
+    let ended = world.resource::<StoryState>().game_over();
+    world.run_system_cached_with(capture, ended).unwrap()
 }
 
 /// Read the map and players visible to one seat, including after a split.
 pub fn snapshot_for(world: &mut World, id: PlayerId) -> Option<Arc<Snapshot>> {
-    observe(world, id, snapshot)
+    observe(world, id, |_, state| state)
+}
+
+// The campaign can end while the observed room still has its own idle script.
+fn observe<T>(
+    world: &mut World,
+    seat: PlayerId,
+    project: impl FnOnce(&mut World, Arc<Snapshot>) -> T,
+) -> Option<T> {
+    let target = observing(world, seat);
+    let ended = world.resource::<StoryState>().game_over();
+    journey::active::for_seat(world, target, |room| {
+        let state = room.run_system_cached_with(capture, ended).unwrap();
+        project(room, state)
+    })
 }
 
 fn capture(
+    In(ended): In<bool>,
     mut game: ResMut<Session>,
     journey: Res<Journey>,
     room: Res<Room>,
@@ -619,7 +680,7 @@ fn capture(
                     })
                     .collect(),
                 hands: Hands::new(bag, stats, focus),
-                can_predict: stats.health > 0. && !input.suppressed(),
+                can_predict: stats.active() && !input.suppressed(),
             },
         }
     };
@@ -628,7 +689,7 @@ fn capture(
         tick: game.tick,
         visit: seats[0].as_ref().map_or(game.visit, |host| host.visit),
         at: journey.scene.at,
-        ended: game.ended,
+        ended,
         seats,
         map,
     })

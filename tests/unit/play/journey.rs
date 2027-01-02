@@ -89,12 +89,12 @@ fn a_pursuit_carries_only_the_target_players_remaining_combat_time() {
     source.spotted(guest, None);
     source.spotted(PlayerId::HOST, None);
     source.enemy_died(guest);
-    let left = source.take_combat(guest);
+    let left = source.scene.take_combat(guest);
     assert_eq!(left, 30.);
     assert!(source.in_battle() && !source.in_combat(guest));
-    destination.resume_combat(guest, left);
+    destination.scene.resume_combat(guest, left);
     assert!(destination.in_combat(guest) && !destination.in_combat(PlayerId::HOST));
-    assert_eq!(source.take_combat(PlayerId::HOST), 120.);
+    assert_eq!(source.scene.take_combat(PlayerId::HOST), 120.);
     assert!(!source.in_battle());
 }
 
@@ -169,14 +169,14 @@ fn a_blocked_side_exit_does_not_catch_a_fall_at_the_corner() {
         journey.exit(&room, &actor, &focus),
         Some(Boundary::Fall)
     ));
-    let neighbors = &mut journey.region.rooms;
+    let neighbors = &mut journey.land.region.rooms;
     neighbors.insert([0, 1, 0], room.clone());
     neighbors.insert([-1, 0, 0], crate::creature::tests::arena());
     assert!(matches!(
         journey.exit(&room, &actor, &focus),
         Some(Boundary::Passage([0, 1, 0], _))
     ));
-    journey.region.rooms.insert([-1, 0, 0], room.clone());
+    journey.land.region.rooms.insert([-1, 0, 0], room.clone());
     assert!(matches!(
         journey.exit(&room, &actor, &focus),
         Some(Boundary::Passage([-1, 0, 0], _))
@@ -186,7 +186,7 @@ fn a_blocked_side_exit_does_not_catch_a_fall_at_the_corner() {
         room.rows as f32 - actor.height(&room),
     );
     actor.outward = Vec2::ONE;
-    journey.region.rooms.insert([0, -1, 0], room.clone());
+    journey.land.region.rooms.insert([0, -1, 0], room.clone());
     assert!(matches!(
         journey.exit(&room, &actor, &focus),
         Some(Boundary::Passage([0, -1, 0], _))
@@ -199,7 +199,7 @@ fn unfinished_actions_stop_at_a_passage_but_not_a_cliff() {
     let mut room = crate::creature::tests::arena();
     room.tiles.fill(default());
     let mut journey = Journey::default();
-    journey.region.rooms.insert([1, 0, 0], room.clone());
+    journey.land.region.rooms.insert([1, 0, 0], room.clone());
     let mut actor = Player::new(vec2(7., 1.));
     actor.outward = Vec2::X;
     let mut focus = Focus::default();
@@ -348,10 +348,19 @@ fn room_mine_keeps_scanning_until_reentry_and_remembers_light_step() {
     mine.opened = false;
     mine.center = [3.5, 1.5];
     let spec = &data.toss[&mine.id];
-    let sample = |clock: &mut hazards::Clock| {
-        clock.mine_tripped(1., &mine, spec, |scan| {
-            scan.trips(hazards::proximity::PLAYER, 1, 1.)
-        })
+    let mut probe = Room::test_grid(5, 5);
+    probe.objects.push(mine.clone());
+    let mut sample = |clock: &mut hazards::Clock| {
+        probe.objects[0].opened = false;
+        clock.step_offscreen(
+            &mut probe,
+            0,
+            spec,
+            1.,
+            |_, scan| scan.trips(hazards::proximity::PLAYER, 1, 1.),
+            &mut |_, _| {},
+        );
+        probe.objects[0].opened
     };
     // Fifty wake frames and forty frames of exposure use up Light Step.
     let mut clock = hazards::Clock::default();
@@ -369,9 +378,9 @@ fn room_mine_keeps_scanning_until_reentry_and_remembers_light_step() {
     };
     cross_to(&mut world, east);
     let journey = world.resource_mut::<Journey>().into_inner();
-    let sensors = &mut journey.rooms.get_mut(&[0; 3]).unwrap().motion.sensors;
+    let sensors = &mut journey.land.rooms.get_mut(&[0; 3]).unwrap().motion.sensors;
     let parked = sensors.get_mut(&1).unwrap();
-    assert!(parked.mine_tripped(1., &mine, spec, |_| true));
+    assert!(sample(parked));
     cross_to(&mut world, [0; 3]);
     let mut sensors = world.query::<&mut hazards::Clock>();
     let mut clock = sensors.single_mut(&mut world).unwrap();
@@ -426,10 +435,10 @@ fn leaving_a_room_releases_lifts_in_place_and_keeps_only_free_spin() {
         assert!(world.get::<Focus>(avatar).unwrap().carried.is_none());
         assert!(!journey.boss_fight());
         assert_eq!(
-            journey.region.rooms[&[0; 3]].objects[0].center,
+            journey.land.region.rooms[&[0; 3]].objects[0].center,
             at.to_array()
         );
-        let (velocity, spin, fall) = &journey.rooms[&[0; 3]].motion.boxes[&0];
+        let (velocity, spin, fall) = &journey.land.rooms[&[0; 3]].motion.boxes[&0];
         assert_eq!(velocity.0, Vec2::ZERO);
         assert_eq!(spin.0, expected);
         assert_eq!(fall.grounded, !held);
@@ -483,6 +492,7 @@ fn crossing_before_and_after_reload_transfers_rounds_once() {
         let room = world.resource::<Room>();
         let inside = journey.other_floor();
         journey
+            .land
             .region
             .rooms
             .insert(inside, crate::creature::tests::arena());
@@ -541,7 +551,7 @@ fn collapse_allows_committed_shots_and_reload_to_finish() {
     world.run_system_once(cross).unwrap();
     let journey = world.resource::<Journey>();
     assert_eq!(journey.scene.at, checkpoint);
-    assert_eq!(journey.rooms[&[0; 3]].after.shots.len(), 1);
+    assert_eq!(journey.land.rooms[&[0; 3]].after.shots.len(), 1);
 }
 
 #[cfg(feature = "client")]
@@ -564,8 +574,8 @@ fn defeat_breaks_contact_in_both_rooms_but_keeps_a_siren_route() {
     player.outward = Vec2::X;
     world.entity_mut(avatar).insert(player);
     world.run_system_once(cross).unwrap();
-    let origin = &world.resource::<Journey>().rooms[&[0; 3]].creatures;
-    assert!(origin[&0].brain.following().unwrap().follows_player());
+    let origin = &world.resource::<Journey>().land.rooms[&[0; 3]].creatures;
+    assert_eq!(origin[&0].brain.pursuing_player(), Some(PlayerId::HOST));
 
     // The checkpoint is in this room. A witness that just lost sight must
     // not follow another exit without first finding the player again.
@@ -577,7 +587,7 @@ fn defeat_breaks_contact_in_both_rooms_but_keeps_a_siren_route() {
         .advance_by(std::time::Duration::from_secs(5));
     world.run_system_once(cross).unwrap();
     assert_eq!(world.get::<Player>(avatar).unwrap().feet, vec2(3., 1.));
-    let origin = &world.resource::<Journey>().rooms[&[0; 3]].creatures;
+    let origin = &world.resource::<Journey>().land.rooms[&[0; 3]].creatures;
     assert!(origin[&0].brain.following().is_none());
     assert!(origin[&1].brain.investigating());
     let mut witness = world.get_mut::<Brain>(guard).unwrap();
@@ -613,8 +623,8 @@ fn adjacent_checkpoint_recall_schedules_the_origin_without_a_pursuit() {
     assert_eq!(world.get::<Vitals>(avatar).unwrap().health, hp);
     let journey = world.resource::<Journey>();
     assert_eq!(journey.scene.at, checkpoint);
-    assert!(journey.schedule.active());
-    let cached = &journey.rooms[&[0, 0, 0]];
+    assert!(journey.land.schedule.active());
+    let cached = &journey.land.rooms[&[0, 0, 0]];
     assert!(cached.creatures[&0].brain.following().is_none());
     assert!(!journey.discovered(""));
 }
@@ -681,7 +691,7 @@ fn camp_boss_injury_defeat_and_fall_return_to_the_camp() {
         world.run_system_once(cross).unwrap();
         let journey = world.resource::<Journey>();
         assert_eq!(journey.scene.at, entrance, "{cause}");
-        assert!(!journey.boss_fight() && journey.travel.is_none());
+        assert!(!journey.boss_fight() && journey.land.travel.is_none());
         assert!(world.resource::<Room>().trial.is_none());
         assert_eq!(
             world.get::<sats::Sats>(avatar).unwrap().points(),
@@ -722,11 +732,10 @@ fn camp_boss_injury_defeat_and_fall_return_to_the_camp() {
 #[ignore = "requires the compiled boss rooms"]
 fn entrance_hints_follow_the_whole_encounter_on_return() {
     for id in ["nio", "comm", "mtn"] {
-        let mut journey = Journey {
-            region: crate::content::test_land(id),
-            ..default()
-        };
+        let mut journey = Journey::default();
+        journey.land.region = crate::content::test_land(id);
         let at = *journey
+            .land
             .region
             .rooms
             .iter()
@@ -734,14 +743,14 @@ fn entrance_hints_follow_the_whole_encounter_on_return() {
             .unwrap()
             .0;
         journey.scene.at = at;
-        let mut lobby = journey.region.rooms.remove(&at).unwrap();
+        let mut lobby = journey.land.region.rooms.remove(&at).unwrap();
         let door = lobby
             .objects
             .iter()
             .position(|o| o.id == "doorboss" && o.sign)
             .unwrap();
         let arena = journey.other_floor();
-        let bosses: Vec<_> = journey.region.rooms[&arena]
+        let bosses: Vec<_> = journey.land.region.rooms[&arena]
             .objects
             .iter()
             .enumerate()
@@ -751,7 +760,7 @@ fn entrance_hints_follow_the_whole_encounter_on_return() {
         for i in bosses {
             lobby.refresh_residents(&journey, false);
             assert!(lobby.objects[door].sign, "{id}");
-            journey.region.rooms.get_mut(&arena).unwrap().objects[i].hp = 0.;
+            journey.land.region.rooms.get_mut(&arena).unwrap().objects[i].hp = 0.;
         }
         lobby.refresh_residents(&journey, true);
         assert!(!lobby.objects[door].sign, "{id}");
@@ -766,6 +775,7 @@ fn indoor_passage_keeps_its_anchor_and_checks_destination_clearance() {
     let region = crate::content::test_land("minst");
     let (mut journey, _) = Journey::enter(region, None).unwrap();
     let (&at, source) = journey
+        .land
         .region
         .rooms
         .iter()
@@ -779,10 +789,10 @@ fn indoor_passage_keeps_its_anchor_and_checks_destination_clearance() {
     let feet = source.objects[slot].threshold();
     let size = Player::new(feet).size(source);
     journey.scene.at = at;
-    let source = journey.region.rooms.remove(&at).unwrap();
+    let source = journey.land.region.rooms.remove(&at).unwrap();
     assert!(journey.use_door(&source, slot, PlayerId::HOST, size));
     journey.scene.passage.take();
-    journey.resume_combat(PlayerId::HOST, 30.);
+    journey.scene.resume_combat(PlayerId::HOST, 30.);
     assert!(!journey.boss_fight());
     assert!(journey.exit_blocked());
     assert!(journey.use_door(&source, slot, PlayerId::HOST, size));
@@ -797,7 +807,7 @@ fn indoor_passage_keeps_its_anchor_and_checks_destination_clearance() {
         }
     ));
     assert_eq!(passage.door_owner(), Some(PlayerId::HOST));
-    let destination = journey.region.rooms.get_mut(&passage.to).unwrap();
+    let destination = journey.land.region.rooms.get_mut(&passage.to).unwrap();
     let cell = (feet + Vec2::Y * (size.y * 0.5)).as_ivec2();
     destination.tiles[(cell.y * destination.columns + cell.x) as usize].solid = true;
     assert!(!journey.use_door(&source, slot, PlayerId::HOST, size));
@@ -812,6 +822,7 @@ fn surface_ambush_releases_on_last_defeat_without_a_boss_or_sighting() {
     let region = crate::content::test_land("surf");
     let (mut journey, _) = Journey::enter(region, None).unwrap();
     let at = journey
+        .land
         .region
         .rooms
         .iter()
@@ -819,7 +830,7 @@ fn surface_ambush_releases_on_last_defeat_without_a_boss_or_sighting() {
         .map(|(k, _)| *k)
         .unwrap();
     journey.scene.at = at;
-    let room = journey.region.rooms.remove(&at).unwrap();
+    let room = journey.land.region.rooms.remove(&at).unwrap();
     let mut world = World::new();
     let mut enemies = Vec::new();
     for (i, obj) in room.objects.iter().enumerate() {
@@ -836,7 +847,10 @@ fn surface_ambush_releases_on_last_defeat_without_a_boss_or_sighting() {
         assert!(run.room_locked() && !run.in_battle());
         world.get_mut::<Health>(id).unwrap().0 = 0.;
     }
-    world.resource_mut::<Journey>().engage(PlayerId::HOST, None);
+    world
+        .resource_mut::<Journey>()
+        .scene
+        .engage(PlayerId::HOST, None);
     world.run_system_once(track_encounter).unwrap();
     let run = world.resource::<Journey>();
     assert!(run.in_battle() && !run.room_locked());
@@ -850,6 +864,7 @@ fn bloat_king_locks_on_sighting_and_leaves_stealth_broken_after_death() {
     let camp = crate::content::test_land("rbl");
     let (mut journey, _) = Journey::enter(camp, None).unwrap();
     let at = *journey
+        .land
         .region
         .rooms
         .iter()
@@ -860,7 +875,7 @@ fn bloat_king_locks_on_sighting_and_leaves_stealth_broken_after_death() {
         })
         .unwrap()
         .0;
-    let room = journey.region.rooms.remove(&at).unwrap();
+    let room = journey.land.region.rooms.remove(&at).unwrap();
     journey.scene.at = at;
     let index = room.trial.as_ref().unwrap().goals[0];
     assert!(room.has_live_boss() && room.encounter_boss(index));

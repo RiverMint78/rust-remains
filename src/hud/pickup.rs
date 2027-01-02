@@ -15,7 +15,6 @@ use crate::{
 };
 use avian2d::prelude::Position;
 use bevy::prelude::*;
-use smallvec::SmallVec;
 use std::borrow::Cow;
 
 pub(super) fn install(app: &mut App) {
@@ -63,7 +62,7 @@ pub(super) struct Response {
 
 /// UnitCaptive has no voiced sample and does not use the player's remark
 /// cooldown. The last visual variant is deliberately silent.
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct CaptiveSpeech(f32);
 
 impl CaptiveSpeech {
@@ -94,7 +93,7 @@ fn captive_lines(
     }
 }
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct NpcSpeech {
     voice: Voice,
     delay: f32,
@@ -175,7 +174,7 @@ fn npc_lines(
     story: Res<StoryState>,
     (mut trades, mut replies): (MessageReader<OpenTrade>, MessageReader<StoryCommand>),
     mut lines: MessageWriter<SpeakerLine>,
-    players: Query<&crate::motor::Player, Without<crate::play::Downed>>,
+    players: Query<(&crate::motor::Player, &crate::play::Vitals)>,
     mut speakers: Query<(Entity, &Prop, &Position, &mut NpcSpeech)>,
 ) {
     // Explicit replies use the same per-speaker delay as random lines.
@@ -200,7 +199,7 @@ fn npc_lines(
         let feet = pos.0 - Vec2::Y * (obj.size[1] * 0.5);
         let action = if players
             .iter()
-            .any(|player| speech.greeting(frames, player.feet - feet))
+            .any(|(player, stats)| stats.active() && speech.greeting(frames, player.feet - feet))
         {
             Some("hi")
         } else {
@@ -395,7 +394,6 @@ struct Source<'w, 's> {
     data: Res<'w, PipData>,
     font: Res<'w, UiFont>,
     menu: Res<'w, Menu>,
-    ui: Res<'w, UiScale>,
     time: Res<'w, Time<Fixed>>,
     actors: Query<'w, 's, (&'static Prop, &'static Position)>,
     story: Res<'w, Content>,
@@ -425,22 +423,47 @@ fn draw(
     let now = view.time.elapsed_secs_f64();
     let loaded = loaded.read().count() != 0;
     let reset = view.visit.is_changed();
+    let Ok((target, actors, camera, transform, mut stack)) = views.single_mut() else {
+        return;
+    };
+    let operator = players.get_mut(actors.operator);
+    let stack = &mut *stack;
+    if loaded {
+        stack.speech = Speech::default();
+    }
+    if reset {
+        stack.bulb = Bulb::default();
+    }
+    stack.active.retain(|caption| {
+        if reset || operator.is_err() || caption.age(now) >= caption.style.lifetime() {
+            commands.entity(caption.entity).despawn();
+            return false;
+        }
+        true
+    });
+    let Ok((&seat, player, stats, mut focus)) = operator else {
+        return;
+    };
     // A scripted reply belongs above its speaker and never consumes the
     // player's independent remark cooldown or opens the dialogue panel.
     const SPEAKER: Color = Color::srgb_u8(255, 204, 0); // visReplic, player uses visReplic2
-    let replies = story.read().filter_map(|event| {
-        let StoryCommand::Actor(uid, ActorAction::Say(id)) = event else {
-            return None;
-        };
-        let (prop, pos) = view.actors.iter().find(|(prop, _)| {
-            let obj = &view.room.objects[prop.0];
-            obj.enabled && obj.is_script_target(uid)
-        })?;
-        let height = view.room.objects[prop.0].size[1];
-        let origin = pos.0 + Vec2::Y * (height * 0.5 + 20. / TILE);
-        Some((id, origin))
-    });
-    let overhead = lines
+    let script = story
+        .read()
+        .filter(|_| seat == PlayerId::HOST)
+        .filter_map(|event| {
+            let StoryCommand::Actor(uid, ActorAction::Say(id)) = event else {
+                return None;
+            };
+            let (prop, pos) = view.actors.iter().find(|(prop, _)| {
+                let obj = &view.room.objects[prop.0];
+                obj.enabled && obj.is_script_target(uid)
+            })?;
+            let height = view.room.objects[prop.0].size[1];
+            let origin = pos.0 + Vec2::Y * (height * 0.5 + 20. / TILE);
+            let text = view.story.remark(id, &view.bindings, &stats.name)?;
+            Some((text, SPEAKER, origin, Style::Remark))
+        });
+    let remarks = lines
         .read()
         .map(|l| (l.0, l.1.as_ref()))
         .chain(freed.read().map(|e| (e.0, "captive/vse")))
@@ -464,151 +487,115 @@ fn draw(
             let line = fastrand::choice(view.text.2.get(key)?)?;
             let height = 110. + (fastrand::f32() - 0.5) * 50.;
             let origin = pos.0 + Vec2::Y * (height / TILE - obj.size[1] * 0.5);
-            Some((line, female, origin))
-        });
-    let replies: SmallVec<[_; 2]> = replies.collect();
-    let ambient: SmallVec<[_; 2]> = overhead.collect();
-    let items: SmallVec<[_; 4]> = items.read().collect();
-    let responses: SmallVec<[_; 2]> = responses.read().collect();
-    for (target, actors, camera, transform, mut stack) in &mut views {
-        let operator = players.get_mut(actors.operator);
-        let stack = &mut *stack;
-        if loaded {
-            stack.speech = Speech::default();
-        }
-        if reset {
-            stack.bulb = Bulb::default();
-        }
-        stack.active.retain(|caption| {
-            if reset || operator.is_err() || caption.age(now) >= caption.style.lifetime() {
-                commands.entity(caption.entity).despawn();
-                return false;
-            }
-            true
-        });
-        let Ok((&seat, player, stats, mut focus)) = operator else {
-            continue;
-        };
-        let pickups = items
-            .iter()
-            .copied()
-            .filter(|item| item.owner == seat)
-            .filter_map(|item| item.feet.map(|feet| (item, feet)))
-            .map(|(item, feet)| {
-                // Exit loot is credited before crossing. Its old room coordinates
-                // are meaningless when the first caption frame is in the next room.
-                let feet = if reset { player.feet } else { feet };
-                let def = view.catalog.get(item.id);
-                let mut text = item_name(&view.text, def);
-                if item.count > 1 {
-                    text.push_str(&format!(" ({})", item.count));
-                }
-                let color = message_color(view.data.entry(def).pickup_color);
-                (text, color, feet, Style::Pickup)
-            });
-        let results = responses
-            .iter()
-            .filter(|result| result.owner == seat)
-            .map(|result| {
-                let height = 110. + (fastrand::f32() - 0.5) * 50.;
-                (
-                    result.text.clone(),
-                    result.color,
-                    result.feet + Vec2::Y * (height / TILE),
-                    Style::Response,
-                )
-            });
-        // visReplic2 and visBulb have the same registered rectangle, font and
-        // screen scale. The former is white and has its own emission cooldown.
-        let speech = focus.remark.take().and_then(|key| {
-            let text = stack.speech.choose(
-                now,
-                &view.text,
-                key,
-                view.preferences.filter_language,
-                &stats.name,
-            )?;
-            let height = 90. + (fastrand::f32() - 0.5) * 20.;
-            let origin = player.feet + Vec2::Y * (height / TILE);
-            Some((text, Color::WHITE, origin, Style::Remark))
-        });
-        let style = &view.data.fields["pickup"];
-        let [x, y, w, h] = style.rect;
-        let script = replies
-            .iter()
-            .filter(|_| seat == PlayerId::HOST)
-            .filter_map(|&(id, origin)| {
-                let text = view.story.remark(id, &view.bindings, &stats.name)?;
-                Some((text, SPEAKER, origin, Style::Remark))
-            });
-        // Both windows hear the same line with their own character's name.
-        let remarks = ambient.iter().filter_map(|&(line, female, origin)| {
             let text = line.spoken(view.preferences.filter_language, female, &stats.name);
             (!text.is_empty()).then(|| (text.into_owned(), SPEAKER, origin, Style::Remark))
         });
-        for (text, color, origin, kind) in pickups
-            .chain(results)
-            .chain(speech)
-            .chain(script)
-            .chain(remarks)
-        {
-            let Some(rise) = stack.bulb.take_rise(now, kind) else {
-                continue;
-            };
-            let origin = if kind == Style::Pickup {
-                let room_size = vec2(view.room.columns as f32, view.room.rows as f32);
-                take_origin(origin, room_size, rise)
-            } else {
-                origin
-            };
-            let entity = super::spawn_readout(
-                &mut commands,
-                target,
-                (
-                    rect(0., 0., w, h),
-                    GlobalZIndex(-1),
-                    Text::new(text),
-                    TextLayout::justify(Justify::Center),
-                    crate::client::InkOutline,
-                    view.font.text(if kind == Style::Remark {
-                        14.
-                    } else {
-                        style.size
-                    }),
-                    UiFont::DENSE,
-                ),
+    let pickups = items
+        .read()
+        .filter(|item| item.owner == seat)
+        .filter_map(|item| item.feet.map(|feet| (item, feet)))
+        .map(|(item, feet)| {
+            // Exit loot is credited before crossing. Its old room coordinates
+            // are meaningless when the first caption frame is in the next room.
+            let feet = if reset { player.feet } else { feet };
+            let def = view.catalog.get(item.id);
+            let mut text = item_name(&view.text, def);
+            if item.count > 1 {
+                text.push_str(&format!(" ({})", item.count));
+            }
+            let color = message_color(view.data.entry(def).pickup_color);
+            (text, color, feet, Style::Pickup)
+        });
+    let results = responses
+        .read()
+        .filter(|result| result.owner == seat)
+        .map(|result| {
+            let height = 110. + (fastrand::f32() - 0.5) * 50.;
+            (
+                result.text.clone(),
+                result.color,
+                result.feet + Vec2::Y * (height / TILE),
+                Style::Response,
             )
-            .id();
-            stack.active.push(Caption {
-                entity,
-                origin,
-                born: now,
-                style: kind,
-                color,
-            });
-        }
+        });
+    // visReplic2 and visBulb have the same registered rectangle, font and
+    // screen scale. The former is white and has its own emission cooldown.
+    let speech = focus.remark.take().and_then(|key| {
+        let text = stack.speech.choose(
+            now,
+            &view.text,
+            key,
+            view.preferences.filter_language,
+            &stats.name,
+        )?;
+        let height = 90. + (fastrand::f32() - 0.5) * 20.;
+        let origin = player.feet + Vec2::Y * (height / TILE);
+        Some((text, Color::WHITE, origin, Style::Remark))
+    });
+    let style = &view.data.fields["pickup"];
+    let [x, y, w, h] = style.rect;
+    for (text, color, origin, kind) in pickups
+        .chain(results)
+        .chain(speech)
+        .chain(script)
+        .chain(remarks)
+    {
+        let Some(rise) = stack.bulb.take_rise(now, kind) else {
+            continue;
+        };
+        let origin = if kind == Style::Pickup {
+            let room_size = vec2(view.room.columns as f32, view.room.rows as f32);
+            take_origin(origin, room_size, rise)
+        } else {
+            origin
+        };
+        let entity = super::spawn_readout(
+            &mut commands,
+            target,
+            (
+                rect(0., 0., w, h),
+                GlobalZIndex(-1),
+                Text::new(text),
+                TextLayout::justify(Justify::Center),
+                crate::client::InkOutline,
+                view.font.text(if kind == Style::Remark {
+                    14.
+                } else {
+                    style.size
+                }),
+                UiFont::DENSE,
+            ),
+        )
+        .id();
+        stack.active.push(Caption {
+            entity,
+            origin,
+            born: now,
+            style: kind,
+            color,
+        });
+    }
 
-        for caption in &stack.active {
-            let age = caption.age(now);
-            let rise = if caption.style == Style::Pickup {
-                age / TILE
-            } else {
-                0.
-            };
-            super::place_caption(
-                commands.entity(caption.entity),
-                camera,
-                transform,
-                caption.origin + Vec2::Y * rise,
-                vec2(x, y),
-                view.ui.0,
-                view.menu.open_for(seat),
-            );
-            let remaining = caption.style.lifetime() - age;
-            let alpha = if remaining < 9. { remaining / 10. } else { 1. };
-            commands
-                .entity(caption.entity)
-                .insert_if_neq(TextColor(caption.color.with_alpha(alpha)));
-        }
+    for caption in &stack.active {
+        let age = caption.age(now);
+        let rise = if caption.style == Style::Pickup {
+            age / TILE
+        } else {
+            0.
+        };
+        super::place_caption(
+            commands.entity(caption.entity),
+            camera,
+            transform,
+            caption.origin + Vec2::Y * rise,
+            vec2(x, y),
+            super::camera_scale(camera),
+            view.menu.open_for(seat),
+        );
+        let remaining = caption.style.lifetime() - age;
+        let alpha = if remaining < 9. { remaining / 10. } else { 1. };
+        commands
+            .entity(caption.entity)
+            .insert_if_neq(TextColor(caption.color.with_alpha(alpha)));
     }
 }

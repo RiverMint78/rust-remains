@@ -100,7 +100,7 @@ fn core_processor_pickup_opens_the_field_once_even_with_a_granted_copy() {
     let torso = Vec2::Y * room.player.height * 0.5;
     let mut world = switch_world(game, room, Vec2::ZERO);
     world.resource_mut::<Journey>().scene.at = at;
-    world.resource_mut::<Journey>().region = core;
+    world.resource_mut::<Journey>().land.region = core;
     world.init_resource::<Messages<Cue>>();
     world.init_resource::<Time<Real>>();
     let id = world
@@ -119,11 +119,11 @@ fn core_processor_pickup_opens_the_field_once_even_with_a_granted_copy() {
         if i == 0 {
             // A map transfer can interrupt attraction. Never consume
             // the one-off script while its dialogue would be lost.
-            world.resource_mut::<Journey>().travel =
+            world.resource_mut::<Journey>().land.travel =
                 Some((Journey::HOME.into(), LandEntry::Transfer(None)));
             pickup.run(&mut world);
             assert!(world.resource::<Messages<StoryRequest>>().is_empty());
-            world.resource_mut::<Journey>().travel = None;
+            world.resource_mut::<Journey>().land.travel = None;
             world
                 .get_mut::<Drop>(item)
                 .unwrap()
@@ -496,7 +496,7 @@ fn workshop_power_and_authored_switches_react_to_commands_once() {
     world.write_message(Trigger::Use(entrance, PlayerId::HOST));
     world.write_message(Trigger::Use(entrance, PlayerId::HOST));
     step.run(&mut world);
-    assert!(world.resource::<Journey>().checkpoint.is_some());
+    assert!(world.resource::<Journey>().land.checkpoint.is_some());
     assert_eq!(world.resource::<Messages<Experience>>().len(), 1);
 }
 
@@ -511,7 +511,7 @@ fn trial(world: &mut World, name: &str) {
         .clone();
     trials::prepare(&mut room, &default());
     let mut journey = Journey::default();
-    journey.region.encounters = library.encounters.clone();
+    journey.land.region.encounters = library.encounters.clone();
     world.insert_resource(journey);
     world.insert_resource(room);
 }

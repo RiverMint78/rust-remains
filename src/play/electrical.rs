@@ -61,7 +61,7 @@ pub(super) fn pulse(
         for (mut player, senses) in &mut players {
             let (middle, player_size) = player.actor.bounds(&room);
             // Unit.udarBox returns before resetting neujaz for a lightning hit.
-            if player.stats.health > 0.
+            if player.stats.active()
                 && senses.accepts_box()
                 && overlaps(middle - pos.0, player_size, size)
             {
@@ -149,17 +149,10 @@ pub(super) fn enter(commands: &mut Commands, room: &Room) {
 #[derive(Message, Clone, Copy)]
 pub(super) struct Shock(PlayerId, Vec2);
 
-/// actTele and actAction both check sight before rejecting a live metal box.
-pub(super) fn touch(
-    commands: &mut Commands,
-    room: &Room,
-    index: usize,
-    point: Vec2,
-    player: PlayerId,
-) -> bool {
+pub(super) fn live_contact(room: &Room, index: usize) -> bool {
     let obj = &room.objects[index];
-    if obj.mat != 1
-        || !matches!(
+    obj.mat == 1
+        && matches!(
             obj.kind,
             Kind::Door
                 | Kind::Container
@@ -169,8 +162,18 @@ pub(super) fn touch(
                 | Kind::Terminal
                 | Kind::Station
         )
-        || room.electro_damage() <= 0.
-    {
+        && room.electro_damage() > 0.
+}
+
+/// actTele and actAction both check sight before rejecting a live metal box.
+pub(super) fn touch(
+    commands: &mut Commands,
+    room: &Room,
+    index: usize,
+    point: Vec2,
+    player: PlayerId,
+) -> bool {
+    if !live_contact(room, index) {
         return false;
     }
     commands.write_message(Shock(player, point));
@@ -230,7 +233,7 @@ pub(super) fn conduct(
         if visit.is_changed() || circuit.is_added() {
             *circuit = Circuit::new(voltage > 0.);
         }
-        let live = voltage > 0. && stats.health > 0. && !room.protects_player();
+        let live = voltage > 0. && stats.active() && !room.protects_player();
         let contact = if live && circuit.cooldown <= frames {
             actor.conductive_contact()
         } else {
@@ -266,7 +269,7 @@ pub(super) fn conduct(
             .map(|shock| Some(shock.1))
             .chain(exposed.then_some(contact))
         {
-            if stats.health <= 0. {
+            if !stats.active() {
                 break;
             }
             let gear = health::Protection::equipped(&bag, &catalog, &pip).during(&story, id);

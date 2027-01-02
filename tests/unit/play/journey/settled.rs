@@ -94,6 +94,7 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
         let a = journey.scene.at;
         let b = [a[0] + 1, a[1], a[2]];
         journey
+            .land
             .region
             .rooms
             .insert(b, crate::creature::tests::arena());
@@ -112,7 +113,7 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
         item.grounded = true;
         item.velocity = Vec2::ZERO;
         item.angular_velocity = 0.;
-        journey.drops.insert(a, vec![item]);
+        journey.land.drops.insert(a, vec![item]);
         let feet = vec2(1.5, 1.);
         let mut app = physics_pair(journey, room, feet, pip, catalog);
         app.add_systems(
@@ -147,7 +148,7 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
         });
         app.update();
         let journey = app.world().resource::<Journey>();
-        let item = &journey.drops[&a][0];
+        let item = &journey.land.drops[&a][0];
         let height = item.feet.y;
         assert_eq!(item.velocity.x > 0., impulse != Vec2::ZERO);
         assert_eq!(item.angular_velocity > 0., impulse != Vec2::ZERO);
@@ -155,7 +156,7 @@ fn breach_on_the_exit_step_releases_sleeping_loot_and_keeps_the_last_impulse() {
         for _ in 0..8 {
             app.update();
         }
-        assert!(app.world().resource::<Journey>().drops[&a][0].feet.y < height - 0.01);
+        assert!(app.world().resource::<Journey>().land.drops[&a][0].feet.y < height - 0.01);
         // The moving pickup has one owner, including on an immediate second visit.
         for to in [a, b, a] {
             app.world_mut().resource_mut::<Journey>().scene.passage = Some(Passage {
@@ -215,8 +216,9 @@ fn idle_platform_supports_a_body_at_either_stop_without_a_saved_track() {
             .unwrap();
         let mut journey = Journey::default();
         let key = [-1, 0, 0];
-        journey.region.rooms.insert(key, room);
+        journey.land.region.rooms.insert(key, room);
         journey
+            .land
             .wake_room(key)
             .1
             .motion
@@ -224,12 +226,12 @@ fn idle_platform_supports_a_body_at_either_stop_without_a_saved_track() {
         let mut schedule = offscreen::arena_schedule(&mut world, journey);
         schedule.run(&mut world);
         let mut journey = world.resource_mut::<Journey>();
-        let motion = &mut journey.rooms.get_mut(&key).unwrap().motion;
+        let motion = &mut journey.land.rooms.get_mut(&key).unwrap().motion;
         assert!(motion.scene.is_none() && motion.corpses[0].1.brain.rides(0));
         // A change elsewhere in the room makes resting riders check again.
         motion.support_lost = true;
         schedule.run(&mut world);
-        let rider = &world.resource::<Journey>().rooms[&key].motion.corpses[0].1;
+        let rider = &world.resource::<Journey>().land.rooms[&key].motion.corpses[0].1;
         assert!(rider.brain.rides(0));
         assert_eq!(rider.position, pos);
     }
@@ -250,9 +252,9 @@ fn offscreen_shuttle_waits_without_a_solver_and_lifts_on_its_first_step() {
         journey.scene.at[1],
         journey.scene.at[2],
     ];
-    journey.region.rooms.insert(key, room);
-    journey.schedule.touch(key);
-    let motion = &mut journey.rooms.entry(key).or_default().motion;
+    journey.land.region.rooms.insert(key, room);
+    journey.land.schedule.touch(key);
+    let motion = &mut journey.land.rooms.entry(key).or_default().motion;
     motion
         .tracks
         .insert(0, (start, platforms::Travel::placed(start, path)));
@@ -266,7 +268,7 @@ fn offscreen_shuttle_waits_without_a_solver_and_lifts_on_its_first_step() {
     item.grounded = true;
     item.velocity = Vec2::ZERO;
     item.angular_velocity = 0.;
-    journey.drops.insert(key, vec![item]);
+    journey.land.drops.insert(key, vec![item]);
     let mut app = physics_pair(
         journey,
         crate::creature::tests::arena(),
@@ -283,39 +285,39 @@ fn offscreen_shuttle_waits_without_a_solver_and_lifts_on_its_first_step() {
     for tick in 1..=crate::SIMULATION_HZ {
         schedule.run(world);
         let journey = world.resource::<Journey>();
-        let motion = &journey.rooms[&key].motion;
-        assert!(motion.scene.is_none() && journey.idle_physics.is_none());
+        let motion = &journey.land.rooms[&key].motion;
+        assert!(motion.scene.is_none() && journey.land.idle_physics.is_none());
         assert_eq!(motion.tracks[&0].0, start);
-        let item = &journey.drops[&key][0];
+        let item = &journey.land.drops[&key][0];
         assert_eq!(item.feet, feet);
         assert_eq!(item.needs_offscreen_step(), tick < crate::SIMULATION_HZ);
     }
     schedule.run(world);
     let journey = world.resource::<Journey>();
-    assert!(journey.rooms[&key].motion.scene.is_some());
-    assert!(journey.drops[&key][0].velocity.y > 0.);
+    assert!(journey.land.rooms[&key].motion.scene.is_some());
+    assert!(journey.land.drops[&key][0].velocity.y > 0.);
 
     // Remove the load so the deck is the only reason to retain the scene.
-    world.resource_mut::<Journey>().drops.remove(&key);
+    world.resource_mut::<Journey>().land.drops.remove(&key);
     for _ in 1..crate::SIMULATION_HZ / 2 {
         schedule.run(world);
     }
     let journey = world.resource::<Journey>();
-    let motion = &journey.rooms[&key].motion;
-    assert!(motion.scene.is_none() && journey.idle_physics.is_some());
+    let motion = &journey.land.rooms[&key].motion;
+    assert!(motion.scene.is_none() && journey.land.idle_physics.is_some());
     assert_eq!(motion.tracks[&0].0, start + Vec2::Y);
-    assert!(journey.region.rooms[&key].objects[0].opened);
+    assert!(journey.land.region.rooms[&key].objects[0].opened);
     for _ in 0..crate::SIMULATION_HZ {
         schedule.run(world);
         assert!(
-            world.resource::<Journey>().rooms[&key]
+            world.resource::<Journey>().land.rooms[&key]
                 .motion
                 .scene
                 .is_none()
         );
     }
     schedule.run(world);
-    let motion = &world.resource::<Journey>().rooms[&key].motion;
+    let motion = &world.resource::<Journey>().land.rooms[&key].motion;
     assert!(motion.scene.is_some());
     assert!(motion.tracks[&0].0.y < start.y + 1.);
 }
@@ -341,9 +343,9 @@ fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
     let mut journey = Journey::default();
     let a = [1, 0, 0];
     let b = journey.scene.at;
-    journey.region.rooms.insert(a, room);
+    journey.land.region.rooms.insert(a, room);
     // A shot reaches the restored room first. Entry reuses that controller.
-    journey.accept_round(a);
+    journey.land.accept_round(a);
     let feet = vec2(1., 1.);
     let mut app = physics_pair(journey, crate::creature::tests::arena(), feet, pip, catalog);
     app.world_mut().insert_resource(data);
@@ -351,8 +353,8 @@ fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
         app.update();
     }
     let away = app.world().resource::<Journey>();
-    assert_eq!(away.region.rooms[&a].objects[0].mass, mass);
-    assert_eq!(away.rooms[&a].turrets[&0].resistance.mass, mass);
+    assert_eq!(away.land.region.rooms[&a].objects[0].mass, mass);
+    assert_eq!(away.land.rooms[&a].turrets[&0].resistance.mass, mass);
     let cross_to = |to| Passage {
         to,
         feet,
@@ -383,16 +385,16 @@ fn detached_wall_turret_keeps_falling_after_departure_and_returns_at_rest() {
     world.resource_mut::<Journey>().scene.passage = Some(cross_to(b));
     app.update();
     let away = app.world().resource::<Journey>();
-    let obj = &away.region.rooms[&a].objects[0];
+    let obj = &away.land.region.rooms[&a].objects[0];
     assert!((obj.center[0] - 5.).abs() < 0.01 && (obj.angle - 0.5).abs() < 0.01);
     for _ in 0..crate::SIMULATION_HZ {
         app.update();
     }
     let away = app.world().resource::<Journey>();
-    let landed = Vec2::from(away.region.rooms[&a].objects[0].center);
-    assert!((away.region.rooms[&a].objects[0].barrel_angle() - bore).abs() > 0.1);
+    let landed = Vec2::from(away.land.region.rooms[&a].objects[0].center);
+    assert!((away.land.region.rooms[&a].objects[0].barrel_angle() - bore).abs() > 0.1);
     assert!(landed.y < 3. && landed.x > 3.);
-    assert_eq!(away.rooms[&a].turrets[&0].position.0, landed);
+    assert_eq!(away.land.rooms[&a].turrets[&0].position.0, landed);
     app.world_mut().resource_mut::<Journey>().scene.passage = Some(cross_to(a));
     app.update();
     let world = app.world_mut();
@@ -462,21 +464,23 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
         drop.angular_velocity = 0.;
 
         let mut journey = Journey::default();
-        journey.region.scaled_level = Some(1);
+        journey.land.region.scaled_level = Some(1);
         let a = journey.scene.at;
         let b = [a[0] + 1, a[1], a[2]];
         let below = [a[0], a[1] + 1, a[2]];
         journey
+            .land
             .region
             .rooms
             .insert(b, crate::creature::tests::arena());
         if lower_room {
             journey
+                .land
                 .region
                 .rooms
                 .insert(below, crate::creature::tests::arena());
         }
-        journey.drops.insert(a, vec![drop]);
+        journey.land.drops.insert(a, vec![drop]);
         let feet = vec2(1.25, 1.);
         let (catalog, pip) = crate::content::test_game().test_inventory();
         let id = catalog.find(spec.kind, &spec.id, spec.variant).unwrap();
@@ -502,14 +506,15 @@ fn physical_pits_deliver_a_chest_and_loose_item_without_sending_them_downstairs(
         let journey = world.resource::<Journey>();
         assert_eq!(journey.scene.at, if hidden { b } else { a });
         let room = if hidden {
-            &journey.region.rooms[&a]
+            &journey.land.region.rooms[&a]
         } else {
             world.resource::<Room>()
         };
         assert!(room.objects[0].opened && !room.objects[0].spawns_entity());
-        assert!(journey.drops.values().all(Vec::is_empty));
+        assert!(journey.land.drops.values().all(Vec::is_empty));
         assert!(
             journey
+                .land
                 .region
                 .rooms
                 .get(&below)
@@ -571,6 +576,7 @@ fn tilted_furniture_pile_keeps_every_pose_across_rapid_room_returns() {
     let a = journey.scene.at;
     let b = [a[0] + 1, a[1], a[2]];
     journey
+        .land
         .region
         .rooms
         .insert(b, crate::creature::tests::arena());
@@ -631,7 +637,7 @@ fn tilted_furniture_pile_keeps_every_pose_across_rapid_room_returns() {
         .unwrap();
     cross(&mut app, b);
     let mut journey = app.world_mut().resource_mut::<Journey>();
-    journey.region.rooms.get_mut(&a).unwrap().tiles[point.x.floor() as usize].solid = false;
+    journey.land.region.rooms.get_mut(&a).unwrap().tiles[point.x.floor() as usize].solid = false;
     cross(&mut app, a);
     app.update();
     assert!(
@@ -662,7 +668,8 @@ fn factory_crossing_keeps_a_falling_crate_in_motion() {
         .map(|i| i as f32 / 4.)
         .find(|&y| {
             room.clear_for(vec2(right, y), size)
-                && journey.region.rooms[&b].clear_for(vec2(half + 9. / TILE, y + 1. / TILE), size)
+                && journey.land.region.rooms[&b]
+                    .clear_for(vec2(half + 9. / TILE, y + 1. / TILE), size)
         })
         .unwrap();
     let target = room
@@ -709,7 +716,7 @@ fn factory_crossing_keeps_a_falling_crate_in_motion() {
         let journey = app.world().resource::<Journey>();
         assert_eq!(journey.scene.at, to);
         if step == 0 {
-            assert!(journey.region.rooms[&a].objects[target].center[1] > ground);
+            assert!(journey.land.region.rooms[&a].objects[target].center[1] > ground);
         }
     }
     for _ in 0..crate::SIMULATION_HZ / 2 {

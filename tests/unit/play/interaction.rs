@@ -125,7 +125,7 @@ fn camp_restock_is_reachable_behind_the_crate_and_shuts_off_in_place() {
     world.write_message(disable);
     world.run_system_once(events::commands).unwrap();
     let journey = world.resource::<Journey>();
-    assert!(journey.campaign.triggers.contains("refill/rbl"));
+    assert!(journey.campaign.read().triggers.contains("refill/rbl"));
     let panel = &world.resource::<Room>().objects[index];
     assert!(panel.enabled && !panel.offers_action(journey));
 }
@@ -408,7 +408,7 @@ fn trial_goal_safe_drops_loot_and_leaves_the_second_box_for_manual_pickup() {
     };
     use_object(&mut world, goal);
     let journey = world.resource::<Journey>();
-    assert!(journey.campaign.triggers.contains("prob_doors"));
+    assert!(journey.campaign.read().triggers.contains("prob_doors"));
     assert!(world.resource::<Room>().objects[case].has_loot());
     let objects = &world.resource::<Room>().objects;
     assert!(objects[goal].opened && !objects[goal].has_loot());
@@ -424,7 +424,10 @@ fn trial_goal_safe_drops_loot_and_leaves_the_second_box_for_manual_pickup() {
     assert_eq!(bags.single(&world).unwrap().durability(cryo), None);
     take_trial_drop(&mut world, "cryo");
     assert_eq!(bags.single(&world).unwrap().durability(cryo), Some(1.));
-    trials::prepare(&mut replay, &world.resource::<Journey>().campaign.triggers);
+    trials::prepare(
+        &mut replay,
+        &world.resource::<Journey>().campaign.read().triggers,
+    );
     assert!(!replay.objects[goal].opened && !replay.objects[goal].has_loot());
     assert!(replay.objects[case].opened && !replay.objects[case].has_loot());
     assert!(replay.port_off && replay.pet_off);

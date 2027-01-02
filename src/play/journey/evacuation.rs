@@ -4,27 +4,25 @@ use super::*;
 use crate::play::vision::Vision;
 
 pub(super) struct Evacuation {
-    land: Journey,
+    field: Journey,
     base: Region,
     sight: Vision,
 }
 
 impl Evacuation {
     pub(super) fn rescale(&mut self, campaign: i8, data: &crate::creature::CreatureData) {
-        self.land.rescale_rooms(campaign, data);
+        self.field.land.rescale_rooms(campaign, data);
     }
 
     fn snapshot(&self) -> Result<JourneySave, &'static str> {
-        let mut save = JourneySave::snapshot_dormant(&self.base, &self.land, &self.sight)?;
-        save.clear_campaign_flags();
-        Ok(save)
+        JourneySave::snapshot_dormant(&self.base, &self.field, &self.sight)
     }
 }
 
 impl Journey {
     pub(crate) fn evacuated_room(&mut self, key: RoomKey) -> Option<&mut Journey> {
-        let old = &mut self.evacuation.as_mut()?.land;
-        old.schedule.contains(key).then_some(old)
+        let old = &mut self.land.evacuation.as_mut()?.field;
+        old.land.schedule.contains(key).then_some(old)
     }
 
     pub(in crate::play) fn evacuate(
@@ -38,18 +36,27 @@ impl Journey {
     ) {
         // No new scene is published until the destination and the ordinary
         // rollback snapshot have both passed validation.
-        let mut land = std::mem::take(source);
+        let mut field = Journey {
+            scene: std::mem::take(&mut source.scene),
+            land: std::mem::take(&mut source.land),
+            campaign: self.campaign.clone(),
+        };
         let mut room = current.clone();
-        park(&mut land, &mut room, residents, drops, None, &[]);
-        for cache in land.rooms.values_mut() {
+        park(
+            &mut field.land,
+            &mut field.scene,
+            &mut room,
+            residents,
+            drops,
+            None,
+            &[],
+        );
+        for cache in field.land.rooms.values_mut() {
             cache.stop_pursuits();
         }
-        if let Some(run) = self.campaign.runs.get(&room.region) {
-            land.campaign.runs.insert(room.region.clone(), run.clone());
-        }
-        land.region.rooms.insert(land.scene.at, room);
-        land.schedule.touch(land.scene.at);
-        self.evacuation = Some(Box::new(Evacuation { land, base, sight }));
+        field.land.region.rooms.insert(field.scene.at, room);
+        field.land.schedule.touch(field.scene.at);
+        self.land.evacuation = Some(Box::new(Evacuation { field, base, sight }));
     }
 
     pub(super) fn step_evacuation(
@@ -57,27 +64,24 @@ impl Journey {
         slots: usize,
         mut simulate: impl FnMut(&mut Journey, &scheduler::Batch),
     ) {
-        let Some(old) = self.evacuation.as_deref_mut() else {
+        let Some(old) = self.land.evacuation.as_deref_mut() else {
             return;
         };
-        let land = &mut old.land;
+        let field = &mut old.field;
         // If neither snapshot was usable, retain the source for diagnostics
         // and fail subsequent saves explicitly. Do not retry every fixed tick.
-        if !land.schedule.active() && !land.traffic.pending() {
+        if !field.land.running() {
             return;
         }
-        let batch = land.schedule.select(None, slots);
-        // A delayed blast can both cancel a first-sighting line and roll
-        // limited loot. Both changes belong to the current campaign.
-        std::mem::swap(&mut land.campaign.triggers, &mut self.campaign.triggers);
-        std::mem::swap(&mut land.campaign.book_drops, &mut self.campaign.book_drops);
-        simulate(land, &batch);
-        std::mem::swap(&mut land.campaign.book_drops, &mut self.campaign.book_drops);
-        std::mem::swap(&mut land.campaign.triggers, &mut self.campaign.triggers);
-        if !land.schedule.active() && !land.traffic.pending() {
+        let batch = field.land.schedule.select(None, slots);
+        simulate(field, &batch);
+        if !field.land.running() {
             match self.evacuation_snapshot() {
                 Ok(Some(save)) => {
-                    self.campaign.visited.insert(save.region.clone(), save);
+                    self.campaign
+                        .write()
+                        .visited
+                        .insert(save.region.clone(), save);
                 }
                 Ok(None) => {}
                 Err(reason) => {
@@ -85,19 +89,20 @@ impl Journey {
                     return;
                 }
             }
-            self.evacuation = None;
+            self.land.evacuation = None;
         }
     }
 
     /// Saving and leaving the clinic both use the latest valid state. Preparing
     /// a transfer must not stop the simulation if its destination fails to load.
     pub(in crate::play) fn evacuation_snapshot(&self) -> Result<Option<JourneySave>, &'static str> {
-        let Some(old) = self.evacuation.as_deref() else {
+        let Some(old) = self.land.evacuation.as_deref() else {
             return Ok(None);
         };
-        let id = &old.land.region_id;
+        let id = &old.field.land.region_id;
         let can_revert = self
             .campaign
+            .read()
             .visited
             .get(id)
             .is_some_and(|saved| &saved.region == id);
@@ -119,14 +124,15 @@ impl Journey {
     ) -> Result<BTreeMap<String, JourneySave>, &'static str> {
         let mut visits = BTreeMap::new();
         if self
+            .land
             .evacuation
             .as_ref()
-            .is_some_and(|old| keep(&old.land.region_id))
+            .is_some_and(|old| keep(&old.field.land.region_id))
             && let Some(save) = self.evacuation_snapshot()?
         {
             visits.insert(save.region.clone(), save);
         }
-        for (id, saved) in &self.campaign.visited {
+        for (id, saved) in &self.campaign.read().visited {
             if keep(id) {
                 visits.entry(id.clone()).or_insert_with(|| saved.clone());
             }
@@ -136,61 +142,63 @@ impl Journey {
 }
 
 #[cfg(test)]
-fn evacuated_field() -> Evacuation {
+fn evacuated_field(clinic: &Journey) -> Evacuation {
     let mut room = crate::creature::tests::arena();
     room.region = "field".into();
     let mut old = Evacuation {
-        land: Journey {
-            region_id: room.region.clone(),
+        field: Journey {
+            campaign: clinic.campaign.clone(),
             ..default()
         },
         base: Region::default(),
         sight: Vision::default(),
     };
+    old.field.land.region_id = room.region.clone();
     old.base.rooms.insert([0; 3], room.clone());
-    old.land.region.rooms.insert([0; 3], room);
-    old.land.schedule.touch([0; 3]);
+    old.field.land.region.rooms.insert([0; 3], room);
+    old.field.land.schedule.touch([0; 3]);
     old
 }
 
 #[test]
 fn a_delayed_alarm_belongs_to_the_campaign_after_evacuation() {
-    let mut clinic = Journey {
-        evacuation: Some(Box::new(evacuated_field())),
-        ..default()
-    };
+    let mut clinic = Journey::default();
+    clinic.land.evacuation = Some(Box::new(evacuated_field(&clinic)));
     clinic.reach_home();
     clinic.step_evacuation(1, |field, _| {
-        field.campaign.triggers.insert("first_sighting".into());
+        field
+            .campaign
+            .write()
+            .triggers
+            .insert("first_sighting".into());
     });
-    assert!(clinic.campaign.triggers.contains("first_sighting"));
+    assert!(clinic.campaign.read().triggers.contains("first_sighting"));
     let visits = clinic.saved_visits(|_| true).unwrap();
     assert!(visits["field"].triggers.is_empty());
     clinic.step_evacuation(0, |_, _| {});
-    assert!(clinic.campaign.triggers.contains("rbl_visited"));
-    assert!(clinic.campaign.triggers.contains("first_sighting"));
+    assert!(clinic.campaign.read().triggers.contains("rbl_visited"));
+    assert!(clinic.campaign.read().triggers.contains("first_sighting"));
 }
 
 #[test]
 fn evacuation_falls_back_only_to_the_same_land_and_keeps_running_during_save() {
-    let mut old = evacuated_field();
+    let mut clinic = Journey::default();
+    let mut old = evacuated_field(&clinic);
     let fallback = old.snapshot().unwrap();
-    old.land.region.rooms.clear();
-    let mut clinic = Journey {
-        evacuation: Some(Box::new(old)),
-        ..default()
-    };
+    old.field.land.region.rooms.clear();
+    clinic.land.evacuation = Some(Box::new(old));
     assert!(clinic.saved_visits(|_| false).unwrap().is_empty());
     assert!(clinic.saved_visits(|_| true).is_err());
     clinic
         .campaign
+        .write()
         .visited
         .insert(fallback.region.clone(), fallback);
     assert!(clinic.saved_visits(|_| true).unwrap().contains_key("field"));
-    assert!(clinic.evacuation.is_some());
+    assert!(clinic.land.evacuation.is_some());
     clinic.step_evacuation(0, |_, _| {});
-    assert!(clinic.evacuation.is_none());
-    assert!(clinic.campaign.visited.contains_key("field"));
+    assert!(clinic.land.evacuation.is_none());
+    assert!(clinic.campaign.read().visited.contains_key("field"));
 }
 
 #[test]
@@ -221,17 +229,15 @@ fn evacuated_gun_hits_its_own_switch_even_at_the_clinic_coordinates() {
     switch.impact = Some(crate::room::ImpactSwitch { damage_type: None });
     let mut room = crate::creature::tests::arena();
     room.objects = vec![gun, switch];
-    let mut land = Journey::default();
-    land.region.rooms.insert(land.scene.at, room);
-    land.wake_room(land.scene.at);
-    let clinic = Journey {
-        evacuation: Some(Box::new(Evacuation {
-            land,
-            base: default(),
-            sight: default(),
-        })),
-        ..default()
-    };
+    let mut field = Journey::default();
+    field.land.region.rooms.insert(field.scene.at, room);
+    field.land.wake_room(field.scene.at);
+    let mut clinic = Journey::default();
+    clinic.land.evacuation = Some(Box::new(Evacuation {
+        field,
+        base: default(),
+        sight: default(),
+    }));
     let (mut app, avatar, hp) = offscreen::gunfire_world(clinic);
     let world = app.world_mut();
     for _ in 0..crate::SIMULATION_HZ {
@@ -239,12 +245,13 @@ fn evacuated_gun_hits_its_own_switch_even_at_the_clinic_coordinates() {
     }
     let old = &world
         .resource::<Journey>()
+        .land
         .evacuation
         .as_ref()
         .unwrap()
-        .land;
+        .field;
     assert!(
-        old.rooms[&old.scene.at]
+        old.land.rooms[&old.scene.at]
             .motion
             .pending
             .iter()
@@ -286,10 +293,8 @@ fn the_clinic_cannot_see_or_hear_a_fuse_at_the_same_coordinates() {
     world
         .entity_mut(entity)
         .insert((Position(vec2(3.5, 1.5)), hazards::Clock::default()));
-    let mut field = Journey {
-        respawn_pending: true,
-        ..default()
-    };
+    let mut field = Journey::default();
+    field.land.respawn_pending = true;
     let mut clinic = Journey::default();
     world
         .run_system_once(
@@ -312,13 +317,18 @@ fn the_clinic_cannot_see_or_hear_a_fuse_at_the_same_coordinates() {
     for _ in 0..4 {
         sim.run(&mut world);
     }
-    let old = world.resource::<Journey>().evacuation.as_ref().unwrap();
-    assert!(!old.land.region.rooms[&[0; 3]].objects[0].broken);
+    let old = world
+        .resource::<Journey>()
+        .land
+        .evacuation
+        .as_ref()
+        .unwrap();
+    assert!(!old.field.land.region.rooms[&[0; 3]].objects[0].broken);
     old.snapshot().unwrap();
     sim.run(&mut world);
     let history = world.resource::<Journey>();
-    if let Some(old) = history.evacuation.as_ref() {
-        assert!(old.land.region.rooms[&[0; 3]].objects[0].broken);
+    if let Some(old) = history.land.evacuation.as_ref() {
+        assert!(old.field.land.region.rooms[&[0; 3]].objects[0].broken);
     }
     assert!(
         history

@@ -263,7 +263,6 @@ pub(super) fn update(
     mut views: Query<(&PlayerView, &Sightline, &mut History)>,
     mut players: Query<(&crate::play::PlayerId, &mut Focus)>,
     mut loaded: MessageReader<crate::play::save::Loaded>,
-    new_player: Query<(), Added<Player>>,
     mut panels: Query<(
         Entity,
         &UiTargetCamera,
@@ -274,7 +273,8 @@ pub(super) fn update(
     )>,
     mut ink: Query<&mut TextColor>,
 ) {
-    let reset = loaded.read().count() > 0;
+    let load = loaded.read().last().copied();
+    let reset = load.is_some();
     for (root, camera, font, mut visible, mut feed, children) in &mut panels {
         let (actors, sight, mut history) = views.get_mut(camera.entity()).unwrap();
         let Ok((&seat, mut focus)) = players.get_mut(actors.operator) else {
@@ -285,7 +285,7 @@ pub(super) fn update(
         if reset {
             *feed = default();
             // World.loadGame clears the log. Changing lands only clears the HUD.
-            if !new_player.is_empty() {
+            if load == Some(crate::play::save::Loaded::Campaign) {
                 history.0.clear();
             }
         }

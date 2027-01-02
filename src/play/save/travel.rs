@@ -6,8 +6,8 @@ use crate::room::{RoomKey, expedition::Run};
 // Game.Encounter redirects the first trip until the encounter exit succeeds.
 pub(super) fn encounter<'a>(mission: &'a str, journey: &Journey) -> &'a str {
     match mission {
-        "random_canter" if !journey.campaign.triggers.contains("encounter_way") => "way",
-        "random_encl" if !journey.campaign.triggers.contains("encounter_post") => "post",
+        "random_canter" if !journey.campaign.read().triggers.contains("encounter_way") => "way",
+        "random_encl" if !journey.campaign.read().triggers.contains("encounter_post") => "post",
         "stable_pi" => match journey.trigger_value("storm") {
             4 => "stable_pi_atk",
             5 => "stable_pi_surf",
@@ -23,19 +23,18 @@ impl Journey {
     }
 
     fn pin_access(&self, current: &str, land: &crate::pip_data::Destination) -> MapTravel {
-        let unlocked = if self.visited_land(&land.id) {
+        let campaign = self.campaign.read();
+        let unlocked = if campaign.visited_land(&land.id) {
             land.revisit
         } else {
-            self.campaign
-                .triggers
-                .contains(&format!("openland_{}", land.id))
+            campaign.triggers.contains(&format!("openland_{}", land.id))
         };
         if !unlocked {
             return MapTravel::Unavailable;
         }
         // Game.checkTravel limits the world map only. Scripted transfers
         // to the ship and the epilogue do not select a map pin.
-        let allowed = match self.trigger_value("fin") {
+        let allowed = match journey::trigger_value(&campaign.triggers, "fin") {
             1 => matches!(land.finale, Some(0 | 1)),
             2 => matches!(land.finale, Some(0 | 2)),
             3 => land.finale == Some(2),
@@ -50,7 +49,8 @@ impl Journey {
 
     // Land.enterLand gives an explicit entrance priority for this trip only.
     pub(in crate::play) fn arrival_feet(&self, room: &Room, explicit: bool) -> Option<Vec2> {
-        self.checkpoint
+        self.land
+            .checkpoint
             .filter(|_| !explicit)
             .map(|(_, feet)| feet)
             .or_else(|| room.spawn_point())
@@ -97,11 +97,12 @@ impl Atlas {
     pub(in crate::play) fn prepare_camp(
         &self,
         id: &str,
-        campaign: &mut journey::CampaignState,
+        game: &mut crate::play::Shared<journey::CampaignState>,
         host: &Vitals,
         catalog: &Catalog,
         data: &PipData,
     ) -> Result<Landing, String> {
+        let campaign = game.read();
         // A visitor may be the first to enter a generated base. Commit its
         // seed only after a successful arrival, just like host travel.
         let fresh = self
@@ -114,25 +115,30 @@ impl Atlas {
             self.region(id, &campaign.runs, campaign.trial_plans.get(id))?
         };
         let old = campaign.visited.get(id).cloned();
-        let landing = Landing::prepare(campaign, region, old, None, host, catalog, data)?;
+        let mut landing = Landing::prepare(&campaign, region, old, None, host, catalog, data)?;
+        drop(campaign);
+        landing.journey.campaign = game.clone();
         if let Some((_, run)) = fresh {
-            campaign.runs.insert(id.into(), run);
+            game.write().runs.insert(id.into(), run);
         }
         Ok(landing)
     }
 
-    pub(in crate::play) fn park_camp(
+    /// Read the live rooms for saving, host arrival and last-visitor departure.
+    /// The camp remains usable if either the baseline or the capture fails.
+    pub(in crate::play) fn capture_camp(
         &self,
         id: &str,
-        journey: &mut Journey,
-        vision: &vision::Vision,
+        camp: &World,
+        vision: Option<&vision::Vision>,
         difficulty: u8,
-    ) -> Result<(), String> {
+    ) -> Result<JourneySave, String> {
+        let journey = camp.resource::<Journey>();
         let base = self.baseline(id, journey, difficulty)?;
-        let mut visit = JourneySave::snapshot_dormant(&base, journey, vision)?;
-        visit.clear_campaign_flags();
-        journey.campaign.visited.insert(id.into(), visit);
-        Ok(())
+        let mut rooms = journey.room_states(vision);
+        rooms.capture_world(journey.scene.at, camp.resource(), camp)?;
+        rooms.occupied(camp.resource())?;
+        Ok(rooms.snapshot(&base)?)
     }
 }
 
@@ -170,33 +176,29 @@ impl Atlas {
         journey.pin_access(current, land)
     }
 
-    pub(crate) fn rune_target<'a>(
+    pub(crate) fn rune_target(
         &self,
-        journey: &'a Journey,
+        journey: &Journey,
         current: &str,
         bag: &Inventory,
         catalog: &Catalog,
-    ) -> Result<(&'a str, crate::catalog::Id), &'static str> {
+    ) -> Result<(String, crate::catalog::Id), &'static str> {
         if bag.alicorn() {
             return Err("info/alicornNot");
         }
         if journey.exit_blocked() {
             return Err("info/noUseCombat");
         }
-        let base = journey
-            .campaign
-            .base
-            .as_deref()
-            .ok_or("info/noReturnBase")?;
-        if base == current || !self.includes(base) || journey.campaign.triggers.contains("noreturn")
-        {
+        let game = journey.campaign.read();
+        let base = game.base.as_deref().ok_or("info/noReturnBase")?;
+        if base == current || !self.includes(base) || game.triggers.contains("noreturn") {
             return Err("info/noReturnHere");
         }
         let rune = catalog
             .find(crate::catalog::Kind::Item, "retr", 0)
             .filter(|&id| bag.quantity(id) > 0)
             .ok_or("info/noReturnHere")?;
-        Ok((base, rune))
+        Ok((base.to_owned(), rune))
     }
 }
 
@@ -302,7 +304,7 @@ impl Landing {
             let (mut journey, room) =
                 Journey::enter_with_triggers(region, entry, &campaign.triggers)?;
             journey.detect_metal(&room, data, host);
-            journey.loot_level = loot_level(host.progress.level, &campaign.triggers);
+            journey.land.loot_level = loot_level(host.progress.level, &campaign.triggers);
             (journey, room, vision::Vision::default(), Vec::new())
         };
         if let Some(at) = entry {
@@ -318,6 +320,40 @@ impl Landing {
             player,
             down,
         })
+    }
+}
+
+impl journey::CampaignState {
+    fn leave(&mut self, from: &str, via: &LandEntry) {
+        if let LandEntry::Encounter { flag, .. } = via {
+            journey::set_trigger(&mut self.triggers, flag, "1");
+        }
+        if matches!(
+            via,
+            LandEntry::Exit(_) | LandEntry::Encounter { passed: true, .. }
+        ) {
+            self.mark_passed(from);
+        }
+    }
+
+    // A new seed invalidates the previous floor's shops and discovery flags.
+    // First-entry loot has already been rolled using the old flags.
+    fn enter_floor(&mut self, id: &str, fresh: Option<(Run, Option<TrialPlan>)>, revisit: bool) {
+        if revisit || fresh.is_some() {
+            self.triggers.insert("firstroom".into());
+        }
+        if let Some((run, plan)) = fresh {
+            self.stages.remove(id);
+            self.runs.insert(id.into(), run);
+            if let Some(plan) = plan {
+                self.trial_plans.insert(id.into(), plan);
+            }
+            Journey::clear_floor(&mut self.vendors, &mut self.triggers, id);
+            #[cfg(feature = "coop")]
+            self.party
+                .switches
+                .retain(|(origin, _)| origin.region != id);
+        }
     }
 }
 
@@ -337,13 +373,11 @@ impl Session<'_, '_> {
             {
                 return Err("mission unavailable".into());
             }
-            if let Some(key) =
-                self.actor
-                    .2
-                    .departure_error(mission, self.journey.campaign.base.as_deref(), || {
-                        self.actor.1.mass(&self.catalog, &self.data)
-                    })
-            {
+            if let Some(key) = self.actor.2.departure_error(
+                mission,
+                self.journey.campaign.read().base.as_deref(),
+                || self.actor.1.mass(&self.catalog, &self.data),
+            ) {
                 return Err(key.into());
             }
         }
@@ -370,37 +404,30 @@ impl Session<'_, '_> {
             LandEntry::Transfer(at) | LandEntry::Exit(at) => at,
             _ => None,
         };
-        let fresh = if let Some(book) = self.atlas.library(id)
-            && let Some(stage) = via.new_stage(
-                self.journey.campaign.runs.get(id),
-                selected_base == Some(true),
-            )? {
+        let campaign = self.journey.campaign.read();
+        let (region, fresh) = if let Some(book) = self.atlas.library(id)
+            && let Some(stage) =
+                via.new_stage(campaign.runs.get(id), selected_base == Some(true))?
+        {
             // The first approach is consumed by rangerStory2, not merely
             // entering the area. A restored trip keeps the entrance it drew.
             let stage = if book.layout.conf == 4 {
-                u8::from(self.journey.campaign.triggers.contains("mbase_visited"))
+                u8::from(campaign.triggers.contains("mbase_visited"))
             } else {
-                self.journey
-                    .campaign
-                    .stages
-                    .get(id)
-                    .copied()
-                    .unwrap_or(stage)
+                campaign.stages.get(id).copied().unwrap_or(stage)
             };
             let run = book.start(self.actor.2.progress.level, stage);
-            let plan = book.draw_trials(&run, &self.journey.campaign.triggers);
-            Some((book, run, plan))
+            let plan = book.draw_trials(&run, &campaign.triggers);
+            let region = book.build_with_trials(&run, &plan)?;
+            (
+                region,
+                Some((run, self.atlas.random_floor(id).then_some(plan))),
+            )
         } else {
-            None
-        };
-        let region = if let Some((book, run, plan)) = &fresh {
-            book.build_with_trials(run, plan)?
-        } else {
-            self.atlas.region(
-                id,
-                &self.journey.campaign.runs,
-                self.journey.campaign.trial_plans.get(id),
-            )?
+            let region = self
+                .atlas
+                .region(id, &campaign.runs, campaign.trial_plans.get(id))?;
+            (region, None)
         };
         let mut evacuation = self.journey.evacuation_snapshot()?;
         let old = match fresh {
@@ -408,14 +435,17 @@ impl Session<'_, '_> {
             #[cfg(feature = "coop")]
             None if let Some(camp) = self.rooms.as_ref().and_then(|rooms| rooms.camps.get(id)) => {
                 let vision = &camp.resource::<journey::active::Camp>().vision;
-                Some(self.capture_camp(id, camp, Some(vision))?)
+                Some(
+                    self.atlas
+                        .capture_camp(id, camp, Some(vision), self.actor.2.difficulty)?,
+                )
             }
             None if evacuation.as_ref().is_some_and(|save| save.region == id) => evacuation.take(),
-            None => self.journey.campaign.visited.get(id).cloned(),
+            None => campaign.visited.get(id).cloned(),
         };
         let revisit = old.is_some();
         let home = id == Journey::HOME;
-        if self.journey.respawn_pending && !home {
+        if self.journey.land.respawn_pending && !home {
             return Err("emergency return requires a base".into());
         }
         let Landing {
@@ -426,7 +456,7 @@ impl Session<'_, '_> {
             player,
             down,
         } = Landing::prepare(
-            &self.journey.campaign,
+            &campaign,
             region,
             old,
             entry,
@@ -434,10 +464,12 @@ impl Session<'_, '_> {
             &self.catalog,
             &self.data,
         )?;
+        drop(campaign);
         let mut source = None;
         // The console gallery is a throwaway test session, never a map return point.
         let mut previous = if advance
-            || self.room.region == crate::play::debug::QUEST_HALL && !self.journey.respawn_pending
+            || self.room.region == crate::play::debug::QUEST_HALL
+                && !self.journey.land.respawn_pending
         {
             None
         } else {
@@ -445,16 +477,38 @@ impl Session<'_, '_> {
                 self.atlas
                     .baseline(&self.room.region, &self.journey, self.actor.2.difficulty)?;
             let snapshot = self.capture_against(&base, Some(&self.vision))?;
-            if self.journey.respawn_pending {
+            if self.journey.land.respawn_pending {
                 source = Some(base);
             }
             Some(snapshot)
+        };
+        #[cfg(feature = "coop")]
+        let staying = if let Some(rooms) = &self.rooms
+            && (!rooms.live.is_empty() || !self.guests.is_empty())
+            && self
+                .data
+                .destinations
+                .iter()
+                .any(|d| d.id == self.room.region && d.base && d.revisit)
+        {
+            Some(
+                self.journey
+                    .recall_point(&self.room)
+                    .ok_or("no camp entrance")?,
+            )
+        } else {
+            None
         };
         // CheckPoint.teleport consumes a non-base return only under hardInv.
         // Change the outgoing snapshot once arrival is known to be possible.
         if via == LandEntry::Checkpoint
             && self.actor.2.progress.rules.limited_weight
-            && self.journey.campaign.runs.contains_key(&self.room.region)
+            && self
+                .journey
+                .campaign
+                .read()
+                .runs
+                .contains_key(&self.room.region)
             && let Some(past) = &mut previous
         {
             past.spend_return()?;
@@ -493,52 +547,38 @@ impl Session<'_, '_> {
                 bag,
                 stats,
             );
-        journey.swap_campaign(&mut self.journey);
-        if let Some(save) = evacuation {
-            journey.campaign.visited.insert(save.region.clone(), save);
-        }
-        let replaced = journey.campaign.visited.remove(id).is_some();
-        let discarded = previous.is_none() || replaced && fresh.is_some();
-        if let Some(mut past) = previous {
-            past.clear_campaign_flags();
-            journey.campaign.visited.insert(past.region.clone(), past);
-        }
-        if let LandEntry::Encounter { flag, .. } = &via {
-            journey.set_trigger(flag, "1");
-        }
-        if matches!(
-            via,
-            LandEntry::Exit(_) | LandEntry::Encounter { passed: true, .. }
-        ) {
-            journey
-                .campaign
-                .triggers
-                .insert(format!("passed_{}", self.room.region));
-        }
-        // The first roll sees the previous state, never its own entry flag.
-        if revisit || fresh.is_some() {
-            journey.campaign.triggers.insert("firstroom".into());
-        }
-        if let Some((_, run, plan)) = fresh {
-            journey.campaign.stages.remove(id);
-            journey.campaign.runs.insert(id.into(), run);
-            if self.atlas.random_floor(id) {
-                journey.campaign.trial_plans.insert(id.into(), plan);
+        journey.campaign = self.journey.campaign.clone();
+        let discarded = {
+            let mut campaign = journey.campaign.write();
+            campaign.leave(&self.room.region, &via);
+            if let Some(visit) = evacuation {
+                campaign.visited.insert(visit.region.clone(), visit);
             }
-            journey.reset_floor_stock(id);
-        }
-        if home {
-            journey.reach_home();
-            self.actor.2.medical = true;
-        } else if arrival_base == Some(false) {
-            // An evacuation from the outpost resumes there until its exit fires.
-            journey.campaign.expedition = Some(id.into());
-        } else if selected_base == Some(false) {
-            journey.campaign.expedition = Some(mission.into());
-        }
+            let replaced = campaign.visited.remove(id).is_some();
+            let discarded = previous.is_none() || (fresh.is_some() && replaced);
+            if let Some(visit) = previous {
+                campaign.visited.insert(visit.region.clone(), visit);
+            }
+            campaign.enter_floor(id, fresh, revisit);
+            if home {
+                campaign.reach_home();
+                self.actor.2.medical = true;
+            } else if arrival_base == Some(false) {
+                // A detour must resume at the encounter until the exit fires.
+                campaign.expedition = Some(id.into());
+            } else if selected_base == Some(false) {
+                campaign.expedition = Some(mission.into());
+            }
+            discarded
+        };
         if discarded {
             // Only unclaimed rolls on the abandoned instance lose their slots.
-            journey.restore_loot_limits(&self.data, &mut drops);
+            let live = match self.party.as_ref() {
+                #[cfg(feature = "coop")]
+                Some(_) => self.rooms.as_ref().unwrap().camp_limits(id),
+                _ => default(),
+            };
+            journey.restore_loot_limits(&self.data, &mut drops, live);
         }
 
         let base = room.base || home || arrival_base == Some(true);
@@ -577,24 +617,34 @@ impl Session<'_, '_> {
             // a slot instead always starts from a fresh StoryState.
             story.defeat = self.story.defeat;
         }
-        // Keep all occupants where they are until the host's trip has
-        // succeeded. Only the replacement of the live entities needs a handoff.
-        #[cfg(feature = "coop")]
-        if self.rooms.is_some() {
-            let destination = id.to_owned();
-            commands.queue(move |world: &mut World| {
-                journey::active::depart_host(world, &destination, via)
-            });
-        }
-        self.install_world(
-            commands,
-            self.actor.0,
-            (journey, room, vision, drops),
-            story,
-        );
-        #[cfg(feature = "coop")]
-        if self.rooms.is_some() {
-            commands.queue(journey::active::arrive_host);
+        match self.party.as_ref() {
+            #[cfg(feature = "coop")]
+            Some(_) => {
+                commands.entity(self.actor.0).insert((
+                    Focus::default(),
+                    Pointer::default(),
+                    swing::Swing::default(),
+                    ranged::Aim::default(),
+                ));
+                commands.insert_resource(journey::active::Departure {
+                    staying: staying.map(|entrance| (entrance, self.vision.take_for_departure())),
+                    via,
+                    journey,
+                    room,
+                    drops,
+                    story,
+                    vision: vision.after_load(&self.vision),
+                });
+            }
+            _ => {
+                self.install_world(
+                    commands,
+                    self.actor.0,
+                    (journey, room, vision, drops),
+                    story,
+                );
+                self.loaded.write(Loaded::Travel);
+            }
         }
         if lost_flight {
             Focus::queue_effect_end(commands, self.actor.0, "potion_fly", false, center);
@@ -630,7 +680,7 @@ fn an_explicit_entrance_cannot_borrow_the_checkpoint() {
     let room = crate::creature::tests::arena();
     let feet = vec2(3., 1.);
     let mut journey = Journey::default();
-    journey.checkpoint = Some((journey.scene.at, feet));
+    journey.land.checkpoint = Some((journey.scene.at, feet));
     assert!(arrival(&journey, &room, true).is_err());
     assert_eq!(arrival(&journey, &room, false).unwrap().0.feet, feet);
 }
@@ -640,21 +690,39 @@ pub(super) fn departed(
     story: Res<StoryState>,
     screen: Option<Res<LoadScreen>>,
     triggers: Res<Messages<Trigger>>,
-    #[cfg(feature = "coop")] session: Option<Res<coop::Session>>,
-    #[cfg(feature = "coop")] requests: Res<Messages<StoryRequest>>,
+    campaign: Option<(Res<PartyRules>, Res<Messages<StoryRequest>>)>,
 ) -> bool {
     // Pit pickups can enqueue take scripts and quotas in FixedLast. Settle
     // them on the old land before replacing its scripts and recounting drops.
-    if journey.travel.is_none() || !triggers.is_empty() {
+    if journey.land.travel.is_none() || !triggers.is_empty() {
         return false;
     }
     // A guest can trigger a one-shot script even on the last step of
     // departure. Finish it before the destination replaces StoryState.
-    #[cfg(feature = "coop")]
-    if session.is_some() && (!story.scripts_idle() || script_requested(&requests)) {
+    if let Some((_, requests)) = campaign
+        && (!story.scripts_idle() || script_requested(&requests))
+    {
         return false;
     }
-    journey.respawn_pending || (story.departed() && screen.is_none_or(|s| s.ready))
+    journey.land.respawn_pending || (story.departed() && screen.is_none_or(|s| s.ready))
+}
+
+// Unlike the solo in-place switch, this can exchange the driving World.
+// Run the same validation and preparation outside the previous schedule.
+#[cfg(feature = "coop")]
+pub(in crate::play) fn change_map(main: &mut World) {
+    if main
+        .get_resource::<Journey>()
+        .is_some_and(|j| j.land.travel.is_some())
+        && main.contains_resource::<Atlas>()
+        && main.run_system_cached(departed).unwrap()
+    {
+        let receipts = main.resource::<Messages<ItemTaken>>().get_cursor_current();
+        main.run_system_cached(travel).unwrap();
+        if let Some(ready) = main.remove_resource::<journey::active::Departure>() {
+            ready.install(main, receipts);
+        }
+    }
 }
 
 pub(super) fn travel(
@@ -663,12 +731,12 @@ pub(super) fn travel(
     mut residents: journey::Residents,
     mut sats: crate::LocalActor<&mut sats::Sats>,
 ) {
-    let Some((id, via)) = session.journey.travel.take() else {
+    let Some((id, via)) = session.journey.land.travel.take() else {
         return;
     };
     if let Err(error) = session.change_land(&mut commands, &id, via, &mut residents, &mut sats) {
         recovery::travel_failed(format_args!("Unable to enter {id}: {error}"));
-        if !session.journey.respawn_pending {
+        if !session.journey.land.respawn_pending {
             *session.story = StoryState::loaded(session.story.hud_after_scene());
         }
     }
@@ -695,16 +763,19 @@ fn an_exit_marks_its_source_only_after_successful_arrival() {
     world.resource_mut::<Room>().region = source.into();
     world.resource_mut::<Room>().objects[0].actions =
         vec![Effect::GoToLand(target.into(), None), Effect::Passed];
-    world.insert_resource(Atlas(
+    world.insert_resource(Atlas::from(MapData(
         BTreeMap::from([(target.into(), Vec::new())]),
         default(),
-    ));
+    )));
     let depart = |world: &mut World| {
         world.write_message(Trigger::Use(0, PlayerId::HOST));
         world.run_system_once(events::resolve).unwrap();
         let journey = world.resource::<Journey>();
-        assert!(matches!(journey.travel, Some((_, LandEntry::Exit(None)))));
-        assert!(!journey.campaign.triggers.contains(&flag));
+        assert!(matches!(
+            journey.land.travel,
+            Some((_, LandEntry::Exit(None)))
+        ));
+        assert!(!journey.campaign.read().triggers.contains(&flag));
         world.resource_mut::<StoryState>().depart_in_blackout();
         world.write_message(Trigger::LimitPicked("book_cm".into()));
         assert!(!world.run_system_once(departed).unwrap());
@@ -718,6 +789,7 @@ fn an_exit_marks_its_source_only_after_successful_arrival() {
         !world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains(&flag)
     );
@@ -730,6 +802,7 @@ fn an_exit_marks_its_source_only_after_successful_arrival() {
         world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains(&flag)
     );
@@ -755,9 +828,9 @@ fn the_home_pin_follows_the_main_quest() {
         ("storm=4", "stable_pi_atk"),
         ("storm=5", "stable_pi_surf"),
     ] {
-        journey.campaign.triggers.insert(flag.into());
+        journey.campaign.write().triggers.insert(flag.into());
         assert_eq!(encounter("stable_pi", &journey), expected);
-        journey.campaign.triggers.remove(flag);
+        journey.campaign.write().triggers.remove(flag);
     }
     assert_eq!(encounter("stable_pi", &journey), "stable_pi");
 }
@@ -796,6 +869,7 @@ fn travel_checks_the_real_first_encounter_and_rune_availability() {
     );
     journey
         .campaign
+        .write()
         .triggers
         .insert(format!("openland_{mission}"));
     assert!(atlas.can_start(mission, Journey::HOME, &journey, &data));
@@ -805,7 +879,11 @@ fn travel_checks_the_real_first_encounter_and_rune_availability() {
     );
     atlas.0.remove("way").unwrap();
     assert!(!atlas.can_start(mission, Journey::HOME, &journey, &data));
-    journey.campaign.triggers.insert("encounter_way".into());
+    journey
+        .campaign
+        .write()
+        .triggers
+        .insert("encounter_way".into());
     assert!(atlas.can_start(mission, Journey::HOME, &journey, &data));
     assert_eq!(
         atlas.map_travel(mission, "grave", &journey, &data),
@@ -821,19 +899,19 @@ fn travel_checks_the_real_first_encounter_and_rune_availability() {
     bag.add_stack(rune, 1);
     assert_eq!(
         atlas.rune_target(&journey, mission, &bag, &catalog),
-        Ok((Journey::HOME, rune))
+        Ok((Journey::HOME.to_owned(), rune))
     );
     assert_eq!(
         atlas.rune_target(&journey, Journey::HOME, &bag, &catalog),
         Err("info/noReturnHere")
     );
-    journey.campaign.triggers.insert("noreturn".into());
+    journey.campaign.write().triggers.insert("noreturn".into());
     assert_eq!(
         atlas.rune_target(&journey, mission, &bag, &catalog),
         Err("info/noReturnHere")
     );
-    journey.campaign.triggers.remove("noreturn");
-    journey.campaign.base = None;
+    journey.campaign.write().triggers.remove("noreturn");
+    journey.campaign.write().base = None;
     assert_eq!(
         atlas.rune_target(&journey, mission, &bag, &catalog),
         Err("info/noReturnBase")
@@ -860,12 +938,17 @@ fn guests_resume_a_camp_without_taking_the_expeditions_return_point() {
     host.progress.level = 20;
     let mut field = Journey::default();
     field.reach_home();
-    field.campaign.triggers.insert("firstroom".into());
+    field.campaign.write().triggers.insert("firstroom".into());
     let return_point = Some(([2, 1, 0], vec2(4., 3.)));
-    field.checkpoint = return_point;
-    field.campaign.triggers.insert("openland_stable_pi".into());
+    field.land.checkpoint = return_point;
     field
         .campaign
+        .write()
+        .triggers
+        .insert("openland_stable_pi".into());
+    field
+        .campaign
+        .write()
         .triggers
         .insert("openland_random_sewer".into());
     let may_enter = |id: &str, current: &str, j: &Journey| {
@@ -886,26 +969,24 @@ fn guests_resume_a_camp_without_taking_the_expeditions_return_point() {
     } = atlas
         .prepare_camp("rbl", &mut field.campaign, &host, &catalog, &data)
         .unwrap();
-    journey.swap_campaign(&mut field);
-    assert!(journey.checkpoint.is_none());
+    assert!(journey.land.checkpoint.is_none());
     let station = room
         .objects
         .iter()
         .position(|o| o.kind == Kind::Station && o.body && o.interactive)
         .unwrap();
     room.objects[station].interactive = false;
-    journey.region.rooms.insert(journey.scene.at, room);
-    atlas
-        .park_camp("rbl", &mut journey, &vision, host.difficulty)
-        .unwrap();
-    field.swap_campaign(&mut journey);
-    assert_eq!(field.checkpoint, return_point);
+    journey.land.region.rooms.insert(journey.scene.at, room);
+    let base = atlas.baseline("rbl", &journey, host.difficulty).unwrap();
+    let visit = JourneySave::snapshot_dormant(&base, &journey, &vision).unwrap();
+    journey.campaign.write().visited.insert("rbl".into(), visit);
+    assert_eq!(field.land.checkpoint, return_point);
     host.progress.level = 100;
     let revisit = atlas
         .prepare_camp("rbl", &mut field.campaign, &host, &catalog, &data)
         .unwrap();
     assert!(!revisit.room.objects[station].interactive);
-    assert_eq!(revisit.journey.loot_level, 19);
+    assert_eq!(revisit.journey.land.loot_level, 19);
 }
 
 #[test]
@@ -928,19 +1009,23 @@ fn checkpoint_returns_and_depleted_doorway_reserves_survive_reentry() {
     let feet = point.checkpoint_feet();
     journey.reach_home();
     assert!(point.opened && point.offers_action(&journey));
-    assert_eq!(journey.checkpoint, Some((journey.scene.at, feet)));
-    assert_eq!(point.checkpoint_destination(&journey), Some("rbl"));
-    journey.campaign.triggers.insert("noreturn".into());
+    assert_eq!(journey.land.checkpoint, Some((journey.scene.at, feet)));
+    assert_eq!(
+        point.checkpoint_destination(&journey).as_deref(),
+        Some("rbl")
+    );
+    journey.campaign.write().triggers.insert("noreturn".into());
     assert!(point.checkpoint_destination(&journey).is_none());
-    journey.campaign.triggers.remove("noreturn");
+    journey.campaign.write().triggers.remove("noreturn");
 
     let (&key, _) = journey
+        .land
         .region
         .rooms
         .iter()
         .find(|(_, r)| r.objects.iter().any(|o| o.reinforcement.is_some()))
         .unwrap();
-    let mut area = journey.region.rooms.remove(&key).unwrap();
+    let mut area = journey.land.region.rooms.remove(&key).unwrap();
     let quota = area
         .objects
         .iter()
@@ -962,20 +1047,20 @@ fn checkpoint_returns_and_depleted_doorway_reserves_survive_reentry() {
     let defeated = area.objects.last_mut().unwrap();
     defeated.hp = 0.;
     let code = defeated.code.clone();
-    journey.region.rooms.insert(key, area);
+    journey.land.region.rooms.insert(key, area);
     let mut save =
         JourneySave::snapshot_on_entry(&make(2), &journey, &room, &vision::Vision::default())
             .unwrap();
     save.spend_return().unwrap();
     let (mut restored, active, ..) = save.restore(make(2), catalog, data).unwrap();
-    restored.campaign.base = Some("rbl".into());
-    assert_eq!(restored.checkpoint, Some((journey.scene.at, feet)));
+    restored.campaign.write().base = Some("rbl".into());
+    assert_eq!(restored.land.checkpoint, Some((journey.scene.at, feet)));
     assert!(
         active.objects[index]
             .checkpoint_destination(&restored)
             .is_none()
     );
-    let mut area = restored.region.rooms.remove(&key).unwrap();
+    let mut area = restored.land.region.rooms.remove(&key).unwrap();
     assert!(area.objects.iter().any(|o| o.code == code && o.hp == 0.));
     assert!(!spawn_reinforcement(
         &mut area,

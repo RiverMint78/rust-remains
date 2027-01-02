@@ -16,6 +16,8 @@ pub(crate) use pet::Companion;
 mod view;
 
 pub(super) fn install(app: &mut App) {
+    #[cfg(feature = "client")]
+    app.add_message::<GhostFlash>();
     app.add_systems(
         FixedLast,
         wild::update
@@ -41,21 +43,28 @@ pub(super) fn install(app: &mut App) {
                 .run_if(any_with_component::<pet::Pet>),
         ),
     );
-    #[cfg(feature = "client")]
+}
+
+#[cfg(feature = "client")]
+pub(super) fn install_view(app: &mut App) {
     view::install(app);
 }
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct Wall {
     center: Vec2,
     age: f32,
     lifetime: Option<f32>,
 }
 
+#[cfg(feature = "client")]
+#[derive(Message, Clone)]
+pub(crate) struct GhostFlash(Vec2);
+
 #[derive(Component)]
 pub(crate) struct Ghost(pub Vec2);
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct Shield {
     pub(crate) owner: PlayerId,
     center: Vec2,
@@ -178,7 +187,7 @@ pub(super) fn cast(
                 let center = target.floor() + vec2(0.5, y + 0.5);
                 // Spell.gwall emits even when the cell failed testTile.
                 #[cfg(feature = "client")]
-                view::flash(commands, center);
+                commands.write_message(GhostFlash(center));
                 if occupied.free(room, center) {
                     commands.spawn((
                         Terrain,
@@ -426,6 +435,8 @@ fn summoned_walls_have_distinct_collision_rules_and_no_xp_placement() {
     room.tiles[18 + 2].ladder = 1;
     let mut world = World::new();
     world.insert_resource(room);
+    #[cfg(feature = "client")]
+    world.init_resource::<Messages<GhostFlash>>();
     let ghost = |mut commands: Commands, room: Res<Room>, occupied: Occupied| {
         let spec = SpellSpec {
             id: "sp_gwall".into(),

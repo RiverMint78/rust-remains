@@ -1,5 +1,5 @@
-//! Fixed steps rotate the simulation queues independently of display frames.
-//! Keep the display queues with their World, just like the readers in its schedules.
+//! Each observer has a cursor per source queue. Fixed and frame readers
+//! consume their own buffers in the presentation world, even across stalls.
 use crate::{
     breakable::{DoorBreak, TileImpact},
     creature::{
@@ -9,92 +9,66 @@ use crate::{
     hud::SpeakerLine,
     motor::MotionEvent,
     play::{
-        Bubble, CombatNumber, CriticalHealth, Freed, ItemTaken, LevelUp, PlayerEmission,
-        RemoteUnlock, RoomVisit, TrapEffect, coop, save::Loaded,
+        Bubble, CameraImpulse, CombatNumber, CriticalHealth, Freed, ItemTaken, LevelUp, NumberKind,
+        PlayerEmission, RemoteUnlock, TrapEffect, save::Loaded,
     },
-    pulse::PulseFx,
+    pulse::{Gunner, PulseFx},
     story::StoryCommand,
 };
 use bevy::{ecs::message::MessageCursor, prelude::*};
 
 struct Queue<T: Message> {
-    source: MessageCursor<T>,
-    display: Messages<T>,
+    cursor: MessageCursor<T>,
+    pending: Vec<T>,
 }
 
 impl<T: Message> Default for Queue<T> {
     fn default() -> Self {
         Self {
-            source: default(),
-            display: default(),
+            cursor: default(),
+            pending: vec![],
         }
     }
 }
 
 impl<T: Message + Clone> Queue<T> {
-    fn collect(&mut self, world: &World, restart: bool) {
-        let messages = world.resource::<Messages<T>>();
-        if restart {
-            // A previous visit or an unseen step can still occupy the older
-            // buffer. Clear keeps the sequence numbers used by MessageReader.
-            self.display.clear();
-            self.source = messages.get_cursor_current();
-            self.display
-                .write_batch(messages.iter_current_update_messages().cloned());
-        } else if !messages.is_empty() {
-            self.display
-                .write_batch(self.source.read(messages).cloned());
+    fn collect(&mut self, world: &World, entering: bool) {
+        let events = world.resource::<Messages<T>>();
+        if entering {
+            // The older buffer may still belong to the previous visit.
+            self.cursor = events.get_cursor_current();
+            self.pending
+                .extend(events.iter_current_update_messages().cloned());
+        } else {
+            self.pending.extend(self.cursor.read(events).cloned());
         }
-    }
-
-    fn swap(&mut self, world: &mut World) {
-        std::mem::swap(
-            &mut self.display,
-            world
-                .resource_mut::<Messages<T>>()
-                .bypass_change_detection(),
-        );
-    }
-
-    fn restore(&mut self, world: &mut World, mut added: MessageCursor<T>) {
-        self.swap(world);
-        // UI actions can also publish gameplay messages, e.g. a purchase.
-        // Forward only these new writes and skip them on the next collection.
-        if !added.is_empty(&self.display) {
-            let mut messages = world.resource_mut::<Messages<T>>();
-            messages.write_batch(added.read(&self.display).cloned());
-            self.source = messages.get_cursor_current();
-        }
-        self.display.update();
     }
 }
 
 macro_rules! effects {
     ($($name:ident: $ty:ty),+ $(,)?) => {
-        #[derive(Resource, Default)]
+        #[derive(Default)]
         pub(super) struct Effects {
-            last: Option<(RoomVisit, u64)>,
             $($name: Queue<$ty>,)+
         }
 
         impl Effects {
-            pub(super) fn collect(&mut self, world: &mut World) {
-                let now = (*world.resource::<RoomVisit>(), coop::tick(world));
-                let restart = self.last.replace(now).is_none_or(|(visit, tick)| {
-                    visit != now.0 || now.1 > tick + 1
-                });
-                $(self.$name.collect(world, restart);)+
+            pub(super) fn install(app: &mut App) {
+                $(app.add_message::<$ty>();)+
             }
 
-            pub(super) fn show(&mut self, world: &mut World, draw: impl FnOnce(&mut World)) {
-                // Pick up input feedback even on a frame with no fixed step.
-                self.collect(world);
-                $(
-                    let $name = self.$name.display.get_cursor_current();
-                    self.$name.swap(world);
-                )+
-                draw(world);
-                $(self.$name.restore(world, $name);)+
+            pub(super) fn collect(&mut self, world: &World, entering: bool) {
+                $(self.$name.collect(world, entering);)+
+            }
+
+            pub(super) fn publish(&mut self, view: &mut World, ids: &super::observe::Ids) {
+                if !self.loaded.pending.is_empty() {
+                    crate::breakable::reset_marks(view);
+                }
+                self.remap(ids);
+                $(if !self.$name.pending.is_empty() {
+                    view.write_message_batch(self.$name.pending.drain(..));
+                })+
             }
         }
     };
@@ -115,6 +89,9 @@ effects! {
     emissions: PlayerEmission,
     unlocks: RemoteUnlock,
     traps: TrapEffect,
+    shakes: CameraImpulse,
+    throws: crate::play::TeleThrow,
+    ghosts: crate::play::summon::GhostFlash,
     doors: DoorBreak,
     tiles: TileImpact,
     motion: MotionEvent,
@@ -126,71 +103,92 @@ effects! {
     freed: Freed,
     speech: SpeakerLine,
     story: StoryCommand,
-    panels: crate::pip::OpenPanel,
     trades: crate::pip::OpenTrade,
-    runes: crate::pip::OpenReturnRune,
-    quests: crate::play::QuestUpdate,
     loaded: Loaded,
+}
+
+impl Effects {
+    fn remap(&mut self, ids: &super::observe::Ids) {
+        for burst in &mut self.bursts.pending {
+            burst.source = ids.get(burst.source);
+        }
+        for status in &mut self.statuses.pending {
+            status.source = ids.get(status.source);
+        }
+        for ripple in &mut self.ripples.pending {
+            ripple.source = ripple.source.map(|id| ids.get(id));
+        }
+        for event in &mut self.throws.pending {
+            event.entity = ids.get(event.entity);
+        }
+        for unlock in &mut self.unlocks.pending {
+            unlock.0 = ids.get(unlock.0);
+        }
+        for number in &mut self.numbers.pending {
+            match &mut number.kind {
+                NumberKind::Creature { target, .. }
+                | NumberKind::CreatureMiss(target)
+                | NumberKind::Status(target, _) => *target = ids.get(*target),
+                _ => {}
+            }
+        }
+        for pulse in &mut self.pulses.pending {
+            if let PulseFx::Cast {
+                gunner: Gunner::Companion(id),
+                ..
+            }
+            | PulseFx::Afterglow {
+                gunner: Gunner::Companion(id),
+                ..
+            } = pulse
+            {
+                *id = ids.get(*id);
+            }
+        }
+        for freed in &mut self.freed.pending {
+            freed.0 = ids.get(freed.0);
+        }
+        for line in &mut self.speech.pending {
+            line.0 = ids.get(line.0);
+        }
+        for trade in &mut self.trades.pending {
+            trade.0 = ids.get(trade.0);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn room() -> World {
-        let mut app = App::new();
-        app.add_plugins((crate::play::PlayPlugin, crate::creature::CreaturePlugin))
-            .init_resource::<RoomVisit>()
-            .init_resource::<coop::Session>();
-        crate::pip::shortcut::install(&mut app);
-        std::mem::take(app.world_mut())
-    }
-
-    fn flashes(mut messages: MessageReader<Flash>) -> Vec<f32> {
-        messages.read().map(|f| f.1.x).collect()
-    }
-
     #[test]
-    fn display_reads_every_fixed_step_once_and_drops_the_previous_visit() {
-        let mut room = room();
-        let mut effects = Effects::default();
+    fn independent_observers_keep_all_steps_and_skip_the_previous_visit() {
+        let mut source = App::new();
+        Effects::install(&mut source);
+        let mut views = [(); 2].map(|_| {
+            let mut view = App::new();
+            Effects::install(&mut view);
+            (view, Effects::default(), MessageCursor::<Flash>::default())
+        });
+        let source = source.world_mut();
+        source.write_message(Flash("old", Vec2::ZERO));
+        source.resource_mut::<Messages<Flash>>().update();
+        let mut entering = true;
         for steps in [0, 1, 4, 8, 0] {
             for i in 0..steps {
-                room.resource_mut::<Messages<Flash>>().update();
-                room.write_message(Flash("blast", Vec2::X * i as f32));
-                effects.collect(&mut room);
+                source.resource_mut::<Messages<Flash>>().update();
+                source.write_message(Flash("blast", Vec2::X * i as f32));
+                for (_, stream, _) in &mut views {
+                    stream.collect(source, false);
+                }
             }
-            effects.show(&mut room, |world| {
-                let seen = world.run_system_cached(flashes).unwrap();
-                assert!(seen.into_iter().eq((0..steps).map(|i| i as f32)));
-            });
+            for (view, stream, reader) in &mut views {
+                stream.collect(source, entering);
+                stream.publish(view.world_mut(), &default());
+                let seen = reader.read(view.world().resource()).map(|f| f.1.x);
+                assert!(seen.eq((0..steps).map(|i| i as f32)));
+            }
+            entering = false;
         }
-        room.write_message(Flash("blast", Vec2::X));
-        effects.collect(&mut room);
-        room.resource_mut::<Messages<Flash>>().update();
-        room.resource_mut::<RoomVisit>().0 += 1;
-        room.write_message(Flash("blast", Vec2::X * 2.));
-        effects.show(&mut room, |world| {
-            assert_eq!(world.run_system_cached(flashes).unwrap(), [2.]);
-        });
-    }
-
-    #[test]
-    fn display_and_simulation_keep_independent_readers_for_shared_messages() {
-        let mut room = room();
-        let mut effects = Effects::default();
-        let mut simulation = MessageCursor::<MotionEvent>::default();
-        let mut display = MessageCursor::<MotionEvent>::default();
-        room.write_message(MotionEvent::AirJump(Vec2::X));
-        effects.collect(&mut room);
-        effects.show(&mut room, |world| {
-            assert_eq!(display.read(world.resource()).count(), 1);
-            world.write_message(MotionEvent::AirJump(Vec2::Y));
-        });
-        assert_eq!(simulation.read(room.resource()).count(), 2);
-        effects.show(&mut room, |world| {
-            assert_eq!(display.read(world.resource()).count(), 1);
-        });
-        assert_eq!(simulation.read(room.resource()).count(), 0);
     }
 }

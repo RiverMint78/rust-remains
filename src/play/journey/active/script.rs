@@ -15,14 +15,14 @@ pub(super) fn relay(from: &mut World, to: &mut World) {
     if from.resource::<Messages<StoryRequest>>().is_empty() {
         return;
     }
-    let at = from.resource::<Journey>().scene.at;
-    // A camp owns its land. A sibling room borrowed the parent land for
-    // its step and has already returned it.
-    let region = from
-        .get_resource::<Room>()
-        .unwrap_or_else(|| to.resource())
-        .region
-        .clone();
+    let (at, region) = if let Some(scene) = from.get_resource::<RoomState>() {
+        (scene.at, to.resource::<Room>().region.clone())
+    } else {
+        (
+            from.resource::<Journey>().scene.at,
+            from.resource::<Room>().region.clone(),
+        )
+    };
     let mut requests = from.resource_mut::<Messages<StoryRequest>>();
     to.write_message_batch(requests.drain().map(|request| {
         match request {
@@ -39,57 +39,35 @@ pub(super) fn relay(from: &mut World, to: &mut World) {
     }));
 }
 
-pub(super) fn pending(story: Res<StoryState>) -> bool {
-    !story.room_commands.is_empty()
+pub(super) fn pending(story: Res<StoryState>, journey: Res<Journey>) -> bool {
+    !story.room_commands.is_empty() || !journey.campaign.read().party.switches.is_empty()
 }
 
-pub(super) fn dispatch(main: &mut World) {
-    main.resource_scope(|main, mut story: Mut<StoryState>| {
-        for (source, command) in story.room_commands.drain(..) {
-            // A guest may leave before the host finishes the dialogue.
-            // Campaign progress must not wait for anyone to revisit the room.
-            match command {
-                StoryCommand::Passed => {
-                    main.resource_mut::<Journey>().mark_passed(&source.region);
-                    continue;
-                }
-                StoryCommand::UpLand => {
-                    main.resource_mut::<Journey>()
-                        .clear_exit(&source.region, source.at);
-                    continue;
-                }
-                _ => {}
-            }
-            if main.resource::<Room>().region == source.region {
-                send(main, source.at, command);
-                continue;
-            }
-            #[cfg(feature = "client")]
-            if let Some(camp) = main.resource_mut::<Rooms>().camps.get_mut(&source.region) {
-                send(camp, source.at, command);
-                continue;
-            }
-            warn!(
-                "Script target was unloaded: {} {:?}",
-                source.region, source.at
-            );
+// Dialogue can outlive the room that requested it. Campaign progress takes
+// effect immediately. Each room consumes only its own commands, once, when
+// its normal gameplay systems next run, even after a camp has closed.
+pub(super) fn dispatch(
+    mut story: ResMut<StoryState>,
+    mut journey: ResMut<Journey>,
+    mut commands: MessageWriter<StoryCommand>,
+) {
+    for (source, command) in story.room_commands.drain(..) {
+        match command {
+            StoryCommand::Passed => journey.mark_passed(&source.region),
+            StoryCommand::UpLand => journey.clear_exit(&source.region, source.at),
+            _ => journey
+                .campaign
+                .write()
+                .party
+                .switches
+                .push((source, command)),
         }
-    });
-}
-
-fn send(land: &mut World, at: RoomKey, command: StoryCommand) {
-    if land.resource::<Journey>().scene.at == at {
-        land.write_message(command);
-    } else if let Some(other) = land.resource_mut::<Rooms>().live.get_mut(&at) {
-        other.write_message(command);
-    } else {
-        // Unoccupied rooms already resume their pending switches on entry.
-        land.resource_mut::<Journey>()
-            .rooms
-            .entry(at)
-            .or_default()
-            .motion
-            .pending
-            .push(Trigger::ResumeScript(Box::new(command)));
+    }
+    let journey = &mut *journey;
+    let mut campaign = journey.campaign.write();
+    for (_, command) in campaign.party.switches.extract_if(.., |(source, _)| {
+        source.at == journey.scene.at && source.region == journey.land.region_id
+    }) {
+        commands.write(command);
     }
 }

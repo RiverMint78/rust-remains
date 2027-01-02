@@ -13,7 +13,7 @@ use crate::{
     pulse::{PulseData, PulseFx},
 };
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub(crate) struct Aim {
     // UnitPlayer.actions advances the equipped weapon and both quick hands.
     // A weapon also bound to a shortcut has just one clock and one pose.
@@ -23,7 +23,7 @@ pub(crate) struct Aim {
     pull: Option<(usize, Action)>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct WeaponAim {
     pub id: Option<Id>,
     pub previous: Vec2,
@@ -46,7 +46,7 @@ struct Series {
     order: Option<sats::OrderId>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Cycle {
     charge: f32,
     series: Option<Series>,
@@ -57,6 +57,7 @@ struct Cycle {
 }
 
 #[cfg(any(feature = "client", test))]
+#[derive(Clone)]
 struct Flash {
     age: f32,
     length: f32,
@@ -286,24 +287,9 @@ impl Flights {
 pub(super) type IncomingShot = Flight;
 
 pub(super) enum ShotTarget {
-    Object {
-        index: usize,
-        generation: u32,
-        at: Vec2,
-        switch: bool,
-    },
+    Object(usize, Vec2),
+    Switch(usize),
     Charge(usize, toss::TossId),
-}
-
-impl ShotTarget {
-    pub(super) fn passed(&self) -> Passed {
-        match *self {
-            Self::Object {
-                index, generation, ..
-            } => Passed::Prop(index, generation),
-            Self::Charge(_, id) => Passed::Body(toss::Body::Charge(id)),
-        }
-    }
 }
 
 pub(super) enum ShotStep {
@@ -739,7 +725,7 @@ pub(super) fn route(
 ) {
     for (actor, bag, vitals, mut aim, swing, mut input, mut sats) in &mut players {
         let torso = actor.center(&room);
-        if vitals.health <= 0. || bag.rat_form() {
+        if !vitals.active() || bag.rat_form() {
             aim.equip([None; 3], torso);
             aim.pull = None;
             continue;
@@ -784,11 +770,7 @@ pub(super) fn route(
 
 pub(super) fn advance(
     mut players: Query<(
-        Entity,
-        &PlayerId,
-        &Player,
-        &mut Inventory,
-        &mut Vitals,
+        (Entity, &PlayerId, &Player, &mut Inventory, &mut Vitals),
         &mut Aim,
         &mut sats::Sats,
         &mut Controls,
@@ -804,8 +786,14 @@ pub(super) fn advance(
 ) {
     let data = &*tick.data;
     let world_dt = tick.time.delta_secs() * REFERENCE_HZ;
-    for (_, &owner, actor, mut bag, mut vitals, mut aim, mut sats, mut input, pointer, mut focus) in
-        &mut players
+    for (
+        (_, &owner, actor, mut bag, mut vitals),
+        mut aim,
+        mut sats,
+        mut input,
+        pointer,
+        mut focus,
+    ) in &mut players
     {
         let primary_dt = aim.hands[0]
             .id
@@ -1163,14 +1151,8 @@ pub(super) fn advance(
     if flights.ordinary.is_empty() {
         return;
     }
-    #[cfg(feature = "coop")]
-    out.avoidance.sample_team(
-        &room,
-        Some(&catalog),
-        players
-            .iter()
-            .map(|(e, &id, actor, bag, stats, ..)| (e, id, actor, stats, bag)),
-    );
+    out.avoidance
+        .sample_team(&room, Some(&catalog), players.iter().map(|(p, ..)| p));
     flights
         .ordinary
         .retain_mut(|shot| shot.travel(world_dt, &room, &props, &mut out));

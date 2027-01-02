@@ -30,7 +30,7 @@ pub(in crate::pip) struct Task {
     pub state: TaskState,
 }
 
-impl Trade {
+impl TradePage {
     pub(super) fn refresh_tasks(
         &mut self,
         c: &Content,
@@ -38,12 +38,13 @@ impl Trade {
         progress: &crate::progression::Progress,
     ) {
         self.tasks.clear();
-        if self.owner != PlayerId::HOST || local_vendor(&self.vendor) {
+        if !self.offers_tasks() {
             return;
         }
+        let campaign = c.journey.campaign.read();
         for (index, q) in c.data.quests.iter().enumerate() {
             if let Some(state) =
-                q.task_state(&self.vendor, &c.journey, &c.data, progress, &c.catalog, bag)
+                q.task_state(&self.vendor, &campaign, &c.data, progress, &c.catalog, bag)
             {
                 self.tasks.push(Task { index, state });
             }

@@ -22,7 +22,7 @@ pub(super) struct Victims<'w, 's>(pub Query<'w, 's, VictimBody<'static>>);
 impl Victims<'_, '_> {
     pub fn living(&self) -> impl Iterator<Item = (PlayerId, &Player, &crate::play::Focus)> {
         self.0.iter().filter_map(|(&id, actor, stats, _, focus)| {
-            (stats.health > 0.).then_some((id, actor, focus))
+            stats.active().then_some((id, actor, focus))
         })
     }
 
@@ -61,7 +61,7 @@ impl Passed {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Travel {
     // Only the intended target may override neutrality. Keep the lock when
     // its room changes simulation mode, but drop it on a physical crossing.
@@ -304,7 +304,7 @@ impl Shot {
         let room = if let Some(active) = active.filter(|_| *key == journey.scene.at) {
             active
         } else {
-            let Some(room) = journey.region.rooms.get(key) else {
+            let Some(room) = journey.land.region.rooms.get(key) else {
                 return false;
             };
             room
@@ -335,7 +335,7 @@ impl Shot {
             ..default()
         };
         *key = to;
-        journey.accept_round(to);
+        journey.land.accept_round(to);
         true
     }
 
@@ -358,7 +358,7 @@ impl Shot {
             if active.is_some() && journey.occupied(*key) {
                 return Approach::Entered(1. - remaining);
             }
-            let Some(room) = journey.region.rooms.get(key) else {
+            let Some(room) = journey.land.region.rooms.get(key) else {
                 return Approach::Stopped;
             };
             let mut hit = Hit {
@@ -367,6 +367,7 @@ impl Shot {
                 fraction: 1.,
             };
             let device = journey
+                .land
                 .resident_devices(*key, self.faction, self.kind)
                 .filter(|(target, _)| !state.passed.contains(&target.passed()))
                 .filter_map(|(target, rect)| {
@@ -377,8 +378,9 @@ impl Shot {
             let origin = hit.blast_origin(self, room);
             let device = device.filter(|&(_, t)| hit.reaches(t));
             loop {
-                let room = &journey.region.rooms[key];
+                let room = &journey.land.region.rooms[key];
                 let next = journey
+                    .land
                     .resident_targets(*key, &rules.actors, |i, obj| {
                         self.can_hit_living(i, obj, state.rival, &rules.actors)
                     })
@@ -407,7 +409,7 @@ impl Shot {
                     continue;
                 }
                 if self.damage > 0. {
-                    let left = journey.resident_impact(
+                    let left = journey.land.resident_impact(
                         *key,
                         i,
                         self.resident_round(),
@@ -423,7 +425,7 @@ impl Shot {
                 return Approach::Stopped;
             }
             if let Some((target, t)) = device {
-                let left = journey.hit_resident_device(
+                let left = journey.land.hit_resident_device(
                     *key,
                     target,
                     self.resident_round(),
@@ -445,7 +447,7 @@ impl Shot {
                 }
                 _ => {
                     if matches!(hit.contact, Contact::Wall(_)) && destroy > 0. {
-                        journey.resident_wall(
+                        journey.land.resident_wall(
                             *key,
                             crate::breakable::WallHit {
                                 impulse: self.direction() * self.knock * SPEED,
@@ -608,7 +610,6 @@ pub(super) fn dexterity(stats: &Vitals, gear: &Protection) -> f32 {
 
 // Unit.udarBullet checks base dexterity before adding UnitPlayer.dexterPlus.
 // Cover replaces the crouch bonus. Dash affects dodge, never gun accuracy.
-#[cfg(feature = "coop")]
 pub(crate) fn projectile_dexterity(player: &Player, stats: &Vitals, gear: &Protection) -> f32 {
     shot_dexterity(player, dexterity(stats, gear))
 }
@@ -623,21 +624,6 @@ fn shot_dexterity(player: &Player, base: f32) -> f32 {
     } else {
         base
     }
-}
-
-pub(super) fn misses(
-    player: &Player,
-    precision: f32,
-    anti_precision: f32,
-    distance: f32,
-    dexter: f32,
-) -> bool {
-    !crate::play::ranged::bullet_hits(
-        precision,
-        anti_precision,
-        distance,
-        shot_dexterity(player, dexter),
-    )
 }
 
 fn contact_chance(player: &Player, dodge_plus: f32, undodge: f32) -> f32 {
@@ -913,8 +899,8 @@ impl Obstacles<'_, '_> {
                     if state.passed.contains(&Passed::Player(id)) {
                         return None;
                     }
-                    let half = actor.size(room) * 0.5;
-                    let t = shot.entry(actor.feet + Vec2::Y * half.y, half)?;
+                    let (center, size) = actor.bounds(room);
+                    let t = shot.entry(center, size * 0.5)?;
                     Some((t, id, Contact::Player(id)))
                 })
                 .min_by(contact_order)
@@ -1052,7 +1038,7 @@ fn fort_rocks_guards_ally_with_security_without_sharing_robot_sight() {
     let (journey, entry) =
         crate::play::Journey::enter(crate::content::test_land("art"), None).unwrap();
     let placements = std::iter::once(&entry)
-        .chain(journey.region.rooms.values())
+        .chain(journey.land.region.rooms.values())
         .flat_map(|room| &room.objects);
     for species in [Zebras, Rangers] {
         let guard = placements
@@ -1092,7 +1078,7 @@ fn incoming_fire_reaches_the_facing_edge_only_after_clearing_both_rooms() {
         ([0, -1, 0], vec2(3.5, 0.), Vec2::NEG_Y, vec2(3.5, 5.)),
         ([0, 1, 0], vec2(3.5, 5.), Vec2::Y, vec2(3.5, 0.)),
     ] {
-        journey.region.rooms.insert(key, active.clone());
+        journey.land.region.rooms.insert(key, active.clone());
         shot.from = edge - direction * 0.25;
         shot.to = edge + direction * 0.75;
         shot.effects.resident_attacker = Some(Offender::Resident(3, 12));
@@ -1124,7 +1110,7 @@ fn incoming_fire_reaches_the_facing_edge_only_after_clearing_both_rooms() {
     };
     let left = [-1, 0, 0];
     let far = [-2, 0, 0];
-    journey.region.rooms.insert(far, active.clone());
+    journey.land.region.rooms.insert(far, active.clone());
     let mut current = far;
     shot.from = vec2(7.75, 2.5);
     shot.to = vec2(8.75, 2.5);
@@ -1136,7 +1122,7 @@ fn incoming_fire_reaches_the_facing_edge_only_after_clearing_both_rooms() {
     assert!(journey.simulating(left));
     assert!(!journey.simulating(far));
     assert!((shot.to.x - shot.from.x - 0.75).abs() < 1e-5);
-    journey.region.rooms.remove(&far);
+    journey.land.region.rooms.remove(&far);
     shot.from = vec2(3., 2.5);
     shot.to = vec2(6., 2.5);
     assert!(matches!(
@@ -1144,7 +1130,7 @@ fn incoming_fire_reaches_the_facing_edge_only_after_clearing_both_rooms() {
         Approach::Flying
     ));
     for (end, old_wall, new_wall) in [(-1., false, false), (9., true, false), (9., false, true)] {
-        journey.region.rooms.get_mut(&left).unwrap().tiles[2 * 8 + 5].solid = old_wall;
+        journey.land.region.rooms.get_mut(&left).unwrap().tiles[2 * 8 + 5].solid = old_wall;
         active.tiles[2 * 8].solid = new_wall;
         shot.to.x = end;
         assert!(matches!(
@@ -1163,7 +1149,7 @@ fn crossing_an_allied_round_never_reassigns_the_hit_to_the_player() {
     room.tiles.fill(default());
     let mut journey = crate::play::Journey::default();
     let mut key = [-1, 0, 0];
-    journey.region.rooms.insert(key, room.clone());
+    journey.land.region.rooms.insert(key, room.clone());
     let mut shot = test_shot(vec2(7.5, 2.), vec2(8.5, 2.), 100, Some(Group::Player), 2);
     shot.effects.resident_attacker = Some(Offender::Resident(3, 12));
     let (raw, local) = shot.impact_damage();
@@ -1210,8 +1196,8 @@ fn offscreen_round_hits_the_first_eligible_device_before_a_wall() {
     let mut journey = crate::play::Journey::default();
     let active = super::tests::arena();
     let key = [-1, 0, 0];
-    journey.region.rooms.insert(key, room);
-    journey.accept_round(key);
+    journey.land.region.rooms.insert(key, room);
+    journey.land.accept_round(key);
     let (catalog, pip) = game.test_inventory();
     let pierce = pip.ranged["rail"][0].pierce;
     let mut world = World::new();
@@ -1256,7 +1242,14 @@ fn offscreen_round_hits_the_first_eligible_device_before_a_wall() {
         assert!((shot.damage - 4.).abs() < 1e-5);
         assert!(matches!(travel.passed.as_slice(), [Passed::Prop(0, 0)]));
     }
-    journey.region.rooms.get_mut(&[-1, 0, 0]).unwrap().tiles[8 + 3].solid = true;
+    journey
+        .land
+        .region
+        .rooms
+        .get_mut(&[-1, 0, 0])
+        .unwrap()
+        .tiles[8 + 3]
+        .solid = true;
     assert!((fire(&mut journey, side, 3) - 3.).abs() < 0.01);
 }
 
@@ -1364,8 +1357,8 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
         room.objects[i].hp = 10.;
         room.objects[i].center = [x, 2.];
     }
-    journey.region.rooms.insert(key, room.clone());
-    journey.accept_round(key);
+    journey.land.region.rooms.insert(key, room.clone());
+    journey.land.accept_round(key);
     let end = shot.to;
     let rules = (&obstacles, players.campaign());
     assert!(matches!(
@@ -1374,7 +1367,7 @@ fn rival_shots_cross_allies_but_not_walls_or_the_nearest_opponent() {
     ));
     assert_eq!(shot.to.x, 3.75);
     shot.to = end;
-    let replacement = &mut journey.region.rooms.get_mut(&key).unwrap().objects[2];
+    let replacement = &mut journey.land.region.rooms.get_mut(&key).unwrap().objects[2];
     replacement.actor.as_mut().unwrap().generation += 1;
     assert!(matches!(
         shot.approach(&mut key, &mut journey, Some(&room), &mut reply, 0., rules),
@@ -1498,7 +1491,6 @@ fn posture_changes_bullet_accuracy_but_dash_only_changes_melee_dodge() {
     assert_eq!(contact_chance(&player, 0.25, 0.), 0.25);
     player.kinetic_dash(Vec2::X, 10.);
     assert_eq!(shot_dexterity(&player, 1.), 1.);
-    assert!(!misses(&player, 0., 0., 8., 1.));
     assert_eq!(contact_chance(&player, 0.25, 1.), 0.25);
     assert_eq!(contact_chance(&player, -0.25, 0.), 0.75);
 }

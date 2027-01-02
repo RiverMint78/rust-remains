@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod animation;
 mod ballistics;
-pub(crate) use ballistics::{Passed, Penetration, ResidentRound, damage_roll};
-#[cfg(feature = "coop")]
-pub(crate) use ballistics::{hit_player, projectile_dexterity};
+pub(crate) use ballistics::{
+    Passed, Penetration, ResidentRound, damage_roll, hit_player, projectile_dexterity,
+};
 mod barrel;
 mod blood_moon;
 mod crossing;
@@ -53,12 +53,12 @@ mod ghoul;
 pub(crate) use ghoul::Wave as GhoulWave;
 mod ground;
 /// Untargetable by physical contacts while buried, or throughout a spectre's life.
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct Intangible;
 
 /// Physical height of a crouching target in world units. Position stays
 /// anchored to the full sprite, so switching poses cannot move its feet.
-#[derive(Component)]
+#[derive(Component, Clone)]
 #[component(storage = "SparseSet")]
 pub(crate) struct LowProfile(pub f32);
 mod hearing;
@@ -685,8 +685,10 @@ pub struct CaptiveArt {
     pub opening: Vec<(Frame, f32, f32)>,
 }
 
-#[derive(Resource, Default, Serialize, Deserialize)]
-pub struct CreatureData {
+pub type CreatureData = crate::content::Table<CreatureTable>;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct CreatureTable {
     pub fixed_music: Vec<String>,
     pub turrets: BTreeMap<String, TurretSpec>,
     pub turret_shots: BTreeMap<usize, Secretion>,
@@ -2020,6 +2022,7 @@ pub(crate) struct Disturbance {
 
 /// Equipment modifies the observation gain and the exposure from running.
 /// An active field also shortens visual range and suppresses instant spotting.
+#[derive(Clone)]
 struct Signature {
     socks: bool,
     visibility: f32,
@@ -2112,7 +2115,7 @@ fn heard_position(player: &Player) -> Vec2 {
     player.feet + vec2(jitter(), jitter())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Suspicion {
     amount: f32,
     hold: u8,
@@ -2146,7 +2149,7 @@ struct Perception<'a> {
     journey: &'a mut crate::play::Journey,
 }
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub(crate) struct Senses {
     observer: Option<Entity>,
     signature: Signature,
@@ -2187,7 +2190,7 @@ impl Senses {
         let mut players = players.peekable();
         players.peek().is_some()
             && players.all(|(&id, stats, senses)| {
-                stats.health <= 0. || senses.pacifies(hostility.is_some_and(|h| h.player(id)))
+                !stats.active() || senses.pacifies(hostility.is_some_and(|h| h.player(id)))
             })
     }
 
@@ -2692,7 +2695,7 @@ impl Victim<'_> {
                         flight.phase = flight::Phase::Clinging;
                     }
                     if stats.slime
-                        && self.vitals.health > 0.
+                        && self.vitals.active()
                         && let Some(key) = self.vitals.slime_contact(
                             pip,
                             damage,
@@ -2763,7 +2766,7 @@ impl Victim<'_> {
             protection.hit_with_impact(player, self.vitals, raw, kind, self.bag, self.focus);
         // UnitBat adds cut on a successful contact, independently of the
         // damage roll and absorption. A collapse has already cleared wounds.
-        if diving && stats.roost && self.vitals.health > 0. {
+        if diving && stats.roost && self.vitals.active() {
             self.vitals.bleeding += body / 3.;
         }
         (impact, amount)
@@ -2826,11 +2829,19 @@ impl Plugin for CreaturePlugin {
         #[cfg(feature = "client")]
         {
             speech::install(app);
-            view::install(app);
-            turret::install_view(app);
+            view::messages(app);
         }
     }
 }
+
+#[cfg(feature = "client")]
+pub(crate) fn install_view(app: &mut App) {
+    view::install(app);
+    turret::install_view(app);
+}
+
+#[cfg(all(feature = "client", feature = "coop"))]
+pub(crate) use {flight::Droplet, thunder::Gun as DeckGun};
 
 type SpikeTarget<'a> = (
     Entity,
@@ -3241,9 +3252,11 @@ impl CreatureItem<'_, '_> {
         let obj = &room.objects[self.prop.0];
         let journey = &mut interact.journey;
         if self.remains.as_ref().is_some_and(|r| r.reforming())
-            || !self
-                .brain
-                .record_health_loss(*self.health, obj, &mut journey.campaign.triggers)
+            || !self.brain.record_health_loss(
+                *self.health,
+                obj,
+                &mut journey.campaign.write().triggers,
+            )
         {
             return;
         }
@@ -3261,7 +3274,7 @@ impl CreatureItem<'_, '_> {
         }
         if !self.health.alive() {
             if player_attack && species.stats.rig == Rig::Alicorn {
-                journey.alicorn_alarm = true;
+                journey.land.alicorn_alarm = true;
             }
             // UnitSlime is a passive hazard (doop). Its death does not
             // shorten a fight with another enemy.
@@ -3376,7 +3389,7 @@ fn perceive(
         if pulse {
             senses.tick(player);
         }
-        if story.for_actor(id).is_some_and(|s| s.defeat > 0.) || vitals.health <= 0. {
+        if story.for_actor(id).is_some_and(|s| s.defeat > 0.) || !vitals.active() {
             senses.clear_detection();
         }
         if pulse {
@@ -3484,8 +3497,18 @@ impl CreatureItem<'_, '_> {
         let thrown = brain.thrown;
         let door_force = self.remains.is_none().then(|| {
             let force = brain.door_force(stats, obj);
-            if brain.investigating() {
-                if brain.tracking || brain.rival.is_some() || patrol || body.lifted {
+            if brain.following().is_some() {
+                // A returning player needs a fresh local sighting. A teammate
+                // who merely stayed in the room does not erase the trail.
+                let returned = brain
+                    .pursuing_player()
+                    .is_some_and(|id| players.iter().any(|p| *p.id == id));
+                if returned
+                    || brain.tracking
+                    || brain.rival.is_some()
+                    || patrol && brain.investigating()
+                    || body.lifted
+                {
                     brain.stop_following();
                 } else {
                     brain.advance_route(&body, stats, interact.journey.scene.at, dt, force);
@@ -3695,7 +3718,7 @@ fn simulate(
     }
     // A living player supplies the listener and friendly controller
     // context when the host is down.
-    players.sort_unstable_by_key(|p| (p.vitals.health <= 0., *p.id));
+    players.sort_unstable_by_key(|p| (!p.vitals.active(), *p.id));
     let dt = interact.time.delta_secs();
     let control = !interact.story.controls(*players[0].id);
     if pulse {
@@ -3704,7 +3727,7 @@ fn simulate(
     }
     interact.targets.carried.clear();
     for (owner, player) in players.iter().enumerate() {
-        if player.vitals.health <= 0. {
+        if !player.vitals.active() {
             continue;
         }
         if let Some(body) = player.focus.carried {
@@ -3788,7 +3811,7 @@ fn simulate(
         // Unit.udarBullet can counter each kicker even on a killing blow.
         if control && stats.retaliates {
             for avatar in &mut players {
-                if avatar.vitals.health > 0. && avatar.senses.take_counter(creature.entity) {
+                if avatar.vitals.active() && avatar.senses.take_counter(creature.entity) {
                     avatar.victim().contact(
                         interact.contact_resources(),
                         Contact::Retaliation,
@@ -3930,7 +3953,7 @@ fn simulate(
             if !enabled
                 || !players
                     .iter()
-                    .any(|p| p.vitals.health > 0. && brain.stepped_on(&body, &p.player))
+                    .any(|p| p.vitals.active() && brain.stepped_on(&body, &p.player))
             {
                 continue;
             }
@@ -3986,7 +4009,7 @@ fn simulate(
             |id| interact.companion.owner(id),
         );
         let pacified = relation == Relation::Neutral;
-        let can_act = enabled && players[index].vitals.health > 0.;
+        let can_act = enabled && players[index].vitals.active();
         if let Some(field) = brain.field {
             if pulse && !pacified && can_act {
                 brain.field_step(
@@ -4397,7 +4420,7 @@ fn simulate(
             recipients = &mut players;
         }
         for victim in recipients {
-            if victim.vitals.health <= 0.
+            if !victim.vitals.active()
                 || stats.slime && victim.player.in_cover()
                 || !victim.senses.touch(&body, &victim.player)
             {

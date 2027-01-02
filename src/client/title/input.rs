@@ -277,10 +277,14 @@ pub(super) fn read(
             continue;
         }
         match event {
-            _ if !t.name.focused
-                && crate::client::display_shortcut(event, &window, &bindings)
-                && (!matches!(t.page, Page::New | Page::Appearance | Page::Prologue)
-                    || !matches!(window.mode, bevy::window::WindowMode::Windowed)) =>
+            _ if crate::client::display_shortcut(
+                event,
+                matches!(window.mode, bevy::window::WindowMode::Windowed),
+                &bindings,
+            ) && (matches!(event, WindowEvent::KeyboardInput(k) if k.key_code == KeyCode::F11)
+                || !t.name.focused
+                    && (!matches!(t.page, Page::New | Page::Appearance | Page::Prologue)
+                        || !matches!(window.mode, bevy::window::WindowMode::Windowed))) =>
             {
                 commands.run_system_cached(crate::client::toggle_fullscreen);
             }

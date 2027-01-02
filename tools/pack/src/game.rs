@@ -3,7 +3,7 @@
 use super::{Build, Result};
 use rust_remains::{
     content::{self, Pack, Writer},
-    pip_data::PipData,
+    pip_data::PipTable,
     room::TILE,
     story::data::Programs,
 };
@@ -93,7 +93,7 @@ fn write_language(
     output: &Path,
     code: &str,
     programs: &Programs,
-    pip: &PipData,
+    pip: &PipTable,
     catalog: &Path,
 ) -> Result<()> {
     let mut wording = Wording::load(code, catalog)?;
@@ -163,6 +163,6 @@ pub fn compile(build: &Build) -> Result<()> {
         write_language(source, output, code, &programs, &pip, &build.chinese)?;
     }
     #[cfg(feature = "debug-saves")]
-    rust_remains::play::save::write_debug_save(output, &catalog, &pip)?;
+    rust_remains::play::save::write_debug_save(output, &catalog, &pip.into())?;
     Ok(())
 }

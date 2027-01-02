@@ -1,5 +1,5 @@
 //! Passage guides use room coordinates, never the camera's visible edges.
-use super::{GuestView, PlayerView, ViewOf, view_layer};
+use super::{PlayerView, ViewOf};
 use crate::{
     hud::Sightline,
     motor::{CROUCH_RATIO, Player},
@@ -31,6 +31,7 @@ fn openings(room: &Room, journey: &Journey, actor: &Player, mut mark: impl FnMut
     let [x, y, z] = journey.scene.at;
     for dir in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
         if !journey
+            .land
             .region
             .rooms
             .contains_key(&[x + dir.x as i32, y - dir.y as i32, z])
@@ -75,7 +76,6 @@ fn openings(room: &Room, journey: &Journey, actor: &Player, mut mark: impl FnMut
 
 fn fade(
     cameras: Query<(&Camera, &GlobalTransform, &Sightline), With<Camera2d>>,
-    ui: Res<UiScale>,
     mut markers: Query<(&ViewOf, &GlobalTransform, &Visibility, &mut Sprite), With<Marker>>,
 ) {
     for (owner, pose, visible, mut sprite) in &mut markers {
@@ -89,7 +89,7 @@ fn fade(
             camera
                 .world_to_viewport(view, pose.transform_point(vec3(x / TILE, y / TILE, 0.)))
                 .ok()
-                .map(|p| p / ui.0)
+                .map(|p| p / crate::hud::camera_scale(camera))
         };
         // The pivot is on the boundary. The visible arrows are all inside it.
         if let (Some(a), Some(b)) = (screen(-27., -11.), screen(0., 11.)) {
@@ -108,14 +108,14 @@ fn draw(
     mut commands: Commands,
     room: Res<Room>,
     journey: Res<Journey>,
-    cameras: Query<(Entity, Has<GuestView>, &PlayerView)>,
+    cameras: Query<(Entity, &PlayerView)>,
     players: Query<&Player>,
     server: Res<crate::vector::Artwork>,
     mut markers: Query<(&ViewOf, &mut Transform, &mut Visibility, &mut Sprite), With<Marker>>,
 ) {
     let tint = journey.tint().to_srgba();
     let color = Color::srgb(tint.red * 0.9, tint.green * 0.9, tint.blue * 0.9);
-    for (camera, guest, view) in &cameras {
+    for (camera, view) in &cameras {
         let mut pool = markers.iter_mut().filter(|(owner, ..)| owner.0 == camera);
         if let Ok(actor) = players.get(view.owner) {
             openings(&room, &journey, actor, |at, dir| {
@@ -132,7 +132,6 @@ fn draw(
                     commands.spawn((
                         Marker,
                         ViewOf(camera),
-                        view_layer(guest),
                         Sprite {
                             color,
                             custom_size: Some(vec2(54., 22.) / TILE),
@@ -158,7 +157,7 @@ fn vertical_passage_signs_use_each_viewers_body_width() {
     }
     let mut journey = Journey::default();
     for y in [-1, 1] {
-        journey.region.rooms.insert([0, y, 0], room.clone());
+        journey.land.region.rooms.insert([0, y, 0], room.clone());
     }
     let mut exits = Vec::new();
     let actor = Player::new(Vec2::ZERO);
@@ -193,8 +192,8 @@ fn signs_follow_the_actual_passage_and_ignore_ordinary_battle() {
     let mut room = crate::creature::tests::arena();
     room.tiles.fill(default());
     let mut journey = Journey::default();
-    journey.region.rooms.insert([1, 0, 0], room.clone());
-    journey.engage(crate::play::PlayerId::HOST, None);
+    journey.land.region.rooms.insert([1, 0, 0], room.clone());
+    journey.scene.engage(crate::play::PlayerId::HOST, None);
     let mut exits = Vec::new();
     let actor = Player::new(Vec2::ZERO);
     openings(&room, &journey, &actor, |p, d| exits.push((p, d)));
@@ -202,7 +201,7 @@ fn signs_follow_the_actual_passage_and_ignore_ordinary_battle() {
     room.open_sky = true;
     openings(&room, &journey, &actor, |_, _| panic!("script-only exit"));
     room.open_sky = false;
-    for tile in &mut journey.region.rooms.get_mut(&[1, 0, 0]).unwrap().tiles {
+    for tile in &mut journey.land.region.rooms.get_mut(&[1, 0, 0]).unwrap().tiles {
         tile.solid = true;
     }
     openings(&room, &journey, &actor, |_, _| panic!("sealed exit"));

@@ -1,14 +1,16 @@
-//! One set of drawables per visible room, shared by all cameras in it.
+//! Mirror the observed room in the render world, preserving local transforms.
 use crate::{
     client::{
-        Screen,
+        ACTOR_STRIDE, AvatarLayers, AvatarView, SWING_TRAIL_Z, Screen, ViewParts, WEAPON_Z,
         glow::{Aura, Dash},
+        paint::SprayCan,
+        player_bar_layer, player_layer,
         screen::FlashBlend,
     },
-    play::vision::Shade,
+    play::{PlayerId, vision::Shade},
 };
 use bevy::{
-    camera::visibility::{NoFrustumCulling, RenderLayers},
+    camera::visibility::NoFrustumCulling,
     ecs::{
         archetype::ArchetypeId, change_detection::Tick, entity::EntityHashMap, query::QueryData,
     },
@@ -22,7 +24,6 @@ struct Primitive {
     transform: Ref<'static, Transform>,
     visibility: Option<Ref<'static, Visibility>>,
     parent: Option<Ref<'static, ChildOf>>,
-    layers: Option<Ref<'static, RenderLayers>>,
     sprite: Option<Ref<'static, Sprite>>,
     anchor: Option<Ref<'static, Anchor>>,
     screen: Option<Ref<'static, SpriteMaterial<Screen>>>,
@@ -36,12 +37,18 @@ struct Primitive {
 }
 
 type Primitives = QueryState<Primitive, Or<(With<Sprite>, With<Mesh2d>, With<Children>)>>;
+type Players = QueryState<(
+    &'static PlayerId,
+    &'static AvatarView,
+    &'static ViewParts,
+    Option<&'static SprayCan>,
+)>;
 
 #[derive(Default)]
 pub(super) struct Sprites {
     query: Option<Primitives>,
+    players: Option<Players>,
     copies: EntityHashMap<Proxy>,
-    layer: usize,
 }
 
 struct Proxy {
@@ -51,7 +58,7 @@ struct Proxy {
 }
 
 impl Sprites {
-    pub(super) fn publish(&mut self, room: &mut World, shell: &mut World, layer: usize) {
+    pub(super) fn publish(&mut self, room: &mut World, shell: &mut World, target: PlayerId) {
         let now = room.increment_change_tick();
         let query = self.query.get_or_insert_with(|| room.query_filtered());
         query.update_archetypes(room);
@@ -60,8 +67,6 @@ impl Sprites {
             shell,
             query,
             copies: &mut self.copies,
-            layer,
-            moved: self.layer != layer,
             now,
         };
         for source in query.iter_manual(room) {
@@ -69,7 +74,6 @@ impl Sprites {
                 frame.draw(source);
             }
         }
-        self.layer = layer;
         // All surviving children now have their new parents.
         self.copies.retain(|_, proxy| {
             if proxy.published == Some(now) {
@@ -80,10 +84,27 @@ impl Sprites {
             }
             false
         });
+        // The local actor draws in front. Adjust only the copy used for rendering.
+        let players = self.players.get_or_insert_with(|| room.query());
+        for (&owner, avatar, parts, can) in players.iter(room) {
+            let body = AvatarLayers(room.get::<Transform>(avatar.body).unwrap().translation.z);
+            for part in parts.iter().chain(can.into_iter().flat_map(SprayCan::iter)) {
+                let Some(proxy) = self.copies.get(&part) else {
+                    continue;
+                };
+                let z = room.get::<Transform>(part).unwrap().translation.z;
+                let depth = player_key(owner, target, body, z);
+                let mut transform = shell.get_mut::<Transform>(proxy.entity).unwrap();
+                if transform.translation.z != depth {
+                    transform.translation.z = depth;
+                }
+            }
+        }
     }
 
     pub(super) fn clear(&mut self, shell: &mut World) {
         self.query = None;
+        self.players = None;
         for (_, proxy) in self.copies.drain() {
             if let Ok(entity) = shell.get_entity_mut(proxy.entity) {
                 entity.despawn();
@@ -92,13 +113,38 @@ impl Sprites {
     }
 }
 
+fn player_key(owner: PlayerId, target: PlayerId, body: AvatarLayers, z: f32) -> f32 {
+    // Retained mesh items can survive a change of spectator target.
+    // Always start from the authored transform, including for the local player.
+    if owner == target || z == 0. {
+        return z;
+    }
+    // Stack other players just below the local player, lowest ID in front.
+    // Keep covered bodies behind furniture and weapons in the open.
+    let stride = ACTOR_STRIDE as u32;
+    let front = AvatarLayers::from_cover(None).crystal().to_bits();
+    let weapon = player_layer(WEAPON_Z, owner);
+    let trail = player_layer(SWING_TRAIL_Z, owner);
+    let part = if (body.inhibitor()..=body.crystal()).contains(&z) {
+        z.to_bits() - owner.0 * stride
+    } else if z == weapon.next_down() {
+        front + 1
+    } else if z == weapon {
+        front + 2
+    } else if (trail..=player_bar_layer(owner, true)).contains(&z) {
+        front + 3 + (z.to_bits() - trail.to_bits())
+    } else {
+        // In particular, the glow of a lifted object follows the object.
+        return z;
+    };
+    f32::from_bits(part - (owner.0 + 1) * stride)
+}
+
 struct Frame<'a> {
     room: &'a World,
     shell: &'a mut World,
     query: &'a Primitives,
     copies: &'a mut EntityHashMap<Proxy>,
-    layer: usize,
-    moved: bool,
     now: Tick,
 }
 
@@ -148,21 +194,6 @@ impl Frame<'_> {
                 shell.entity_mut(id).remove::<ChildOf>();
             }
         }
-        if self.moved
-            || proxy.published.is_none()
-            || source
-                .layers
-                .as_ref()
-                .is_some_and(|v| changed(v.last_changed()))
-        {
-            // Offset both the common layer and each private layer. A ripple
-            // can outlive the camera that saw it before the players split.
-            let layers = match source.layers {
-                Some(layers) => layers.iter().map(|n| self.layer + n).collect(),
-                None => RenderLayers::layer(self.layer),
-            };
-            shell.entity_mut(id).insert(layers);
-        }
         proxy.copy(shell, now, Some(source.transform));
         if source.visibility.is_some() {
             proxy.copy(shell, now, source.visibility);
@@ -206,7 +237,33 @@ impl Proxy {
 }
 
 #[test]
-fn moving_a_view_keeps_local_children_and_isolates_private_passes() {
+fn each_camera_keeps_its_player_above_other_players_and_their_weapons() {
+    let seats = [PlayerId::HOST, PlayerId(1), PlayerId(2)];
+    for target in seats {
+        let mut back_to_front = seats;
+        back_to_front.sort_by_key(|id| (*id == target, std::cmp::Reverse(id.0)));
+        let layers = back_to_front.into_iter().flat_map(|id| {
+            let body = AvatarLayers(player_layer(AvatarLayers::from_cover(None).0, id));
+            let weapon = player_layer(WEAPON_Z, id);
+            [
+                body.inhibitor(),
+                body.0,
+                body.horn(),
+                body.crystal(),
+                weapon.next_down(),
+                weapon,
+                player_layer(SWING_TRAIL_Z, id),
+                player_bar_layer(id, false),
+                player_bar_layer(id, true),
+            ]
+            .map(|z| player_key(id, target, body, z))
+        });
+        assert!(layers.is_sorted_by(|a, b| a < b));
+    }
+}
+
+#[test]
+fn publishing_preserves_local_children_and_retires_stale_sprites() {
     let mut room = World::new();
     let mut shell = World::new();
     let parent = room
@@ -226,11 +283,10 @@ fn moving_a_view_keeps_local_children_and_isolates_private_passes() {
         .spawn((
             Mesh2d::default(),
             MeshMaterial2d::<Shade>(Handle::default()),
-            RenderLayers::layer(2),
         ))
         .id();
     let mut sprites = Sprites::default();
-    sprites.publish(&mut room, &mut shell, 3);
+    sprites.publish(&mut room, &mut shell, PlayerId::HOST);
     let body = sprites.copies[&parent].entity;
     let pass = sprites.copies[&sprite].entity;
     let shade = sprites.copies[&mask].entity;
@@ -240,30 +296,13 @@ fn moving_a_view_keeps_local_children_and_isolates_private_passes() {
     assert_eq!(shell.get::<Anchor>(pass), Some(&Anchor::TOP_LEFT));
     assert!(shell.get::<SpriteMaterial<Screen>>(pass).is_some());
     assert!(shell.get::<MeshMaterial2d<Shade>>(shade).is_some());
-    assert_eq!(
-        shell.get::<RenderLayers>(pass),
-        Some(&RenderLayers::layer(3))
-    );
-    assert_eq!(
-        shell.get::<RenderLayers>(shade),
-        Some(&RenderLayers::layer(5))
-    );
-
     let stamp = shell
         .entity(pass)
         .get_ref::<Sprite>()
         .unwrap()
         .last_changed();
     shell.increment_change_tick();
-    sprites.publish(&mut room, &mut shell, 6);
-    assert_eq!(
-        shell.get::<RenderLayers>(pass),
-        Some(&RenderLayers::layer(6))
-    );
-    assert_eq!(
-        shell.get::<RenderLayers>(shade),
-        Some(&RenderLayers::layer(8))
-    );
+    sprites.publish(&mut room, &mut shell, PlayerId::HOST);
     assert_eq!(
         shell
             .entity(pass)
@@ -278,7 +317,7 @@ fn moving_a_view_keeps_local_children_and_isolates_private_passes() {
     room.entity_mut(sprite)
         .remove::<(ChildOf, SpriteMaterial<Screen>)>();
     room.despawn(mask);
-    sprites.publish(&mut room, &mut shell, 6);
+    sprites.publish(&mut room, &mut shell, PlayerId::HOST);
     assert!(shell.get_entity(body).is_err());
     assert!(shell.get_entity(shade).is_err());
     assert!(shell.entity(pass).get::<ChildOf>().is_none());

@@ -2,7 +2,7 @@
 //! A single sample per grid vertex keeps the upload independent of resolution.
 use super::Vision;
 use crate::{
-    client::{GuestView, PlayerView, ViewOf, view_layer},
+    client::{PlayerView, ViewOf},
     play::Vitals,
     room::Room,
 };
@@ -86,13 +86,13 @@ struct Mask {
 
 fn setup(
     mut commands: Commands,
-    cameras: Query<(Entity, Has<GuestView>), Added<Camera2d>>,
+    cameras: Query<Entity, Added<Camera2d>>,
     room: Res<Room>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<Shade>>,
 ) {
-    for (camera, guest) in &cameras {
+    for camera in &cameras {
         // Grafon scales each texel to a tile and offsets the upper left by
         // (-1/2, -3/2). Its extra rows and columns stay black on every visit.
         let size = vec2(room.columns as f32, room.rows as f32);
@@ -113,7 +113,6 @@ fn setup(
         let texture = images.add(image);
         commands.spawn((
             ViewOf(camera),
-            view_layer(guest),
             Mesh2d(meshes.add(Rectangle::new(width as f32, height as f32))),
             MeshMaterial2d(materials.add(Shade {
                 map: texture.clone(),
@@ -191,45 +190,40 @@ fn opposite_players_upload_independent_exploration_masks() {
     world.init_resource::<Assets<Shade>>();
     world.init_resource::<Assets<Image>>();
     let room = Room::test_grid(48, 25);
-    let [host, guest] = [(PlayerId::HOST, 4.), (PlayerId(1), 44.)].map(|(id, x)| {
+    let [left, right] = [(PlayerId::HOST, 4.), (PlayerId(1), 44.)].map(|(id, x)| {
         let mut vision = Vision::default();
         vision.enter(&room, [0; 3], &crate::motor::Player::new(vec2(x, 4.)));
-        let owner = world.spawn((id, vision, Vitals::new(default()))).id();
-        let mut camera = world.spawn((
+        world.spawn((id, vision, Vitals::new(default()))).id()
+    });
+    let guest = world
+        .spawn((
             Camera2d,
             PlayerView {
-                seat: id,
-                operator: owner,
-                owner,
+                seat: PlayerId(1),
+                operator: right,
+                owner: right,
             },
-        ));
-        if id != PlayerId::HOST {
-            camera.insert(GuestView(id));
-        }
-        camera.id()
-    });
+        ))
+        .id();
     world.insert_resource(room);
     world.run_system_once(setup).unwrap();
-    let mut masks = world.query::<(&ViewOf, &Mask)>();
-    assert_eq!(masks.iter(&world).count(), 2);
-    let [left, right] = [host, guest].map(|c| world.get::<PlayerView>(c).unwrap().owner);
+    let mut masks = world.query::<&Mask>();
     // The two actors have the same vision generation when spectating starts.
     for target in [right, left, right] {
         world.get_mut::<PlayerView>(guest).unwrap().owner = target;
         world.run_system_once(upload).unwrap();
-        for (camera, mask) in masks.iter(&world) {
-            let image = world
-                .resource::<Assets<Image>>()
-                .get(&mask.texture)
-                .unwrap();
-            let rows = image
-                .data
-                .as_ref()
-                .unwrap()
-                .chunks_exact(image.width() as usize);
-            let lit = |x: usize| rows.clone().any(|row| row[x] == 255);
-            let follows_host = camera.0 == host || target == left;
-            assert_eq!((lit(4), lit(44)), (follows_host, !follows_host));
-        }
+        let mask = masks.single(&world).unwrap();
+        let image = world
+            .resource::<Assets<Image>>()
+            .get(&mask.texture)
+            .unwrap();
+        let rows = image
+            .data
+            .as_ref()
+            .unwrap()
+            .chunks_exact(image.width() as usize);
+        let lit = |x: usize| rows.clone().any(|row| row[x] == 255);
+        let follows_host = target == left;
+        assert_eq!((lit(4), lit(44)), (follows_host, !follows_host));
     }
 }

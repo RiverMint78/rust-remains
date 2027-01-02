@@ -5,6 +5,32 @@ use crate::play::strike::{AUDIBLE_DECALS, HitArea};
 mod crossing;
 pub(super) use crossing::Transit;
 
+impl crate::room::Object {
+    pub(in crate::play) fn intercepts_round(
+        &self,
+        index: usize,
+        crossed: &[Passed],
+        switch: bool,
+        health: Option<&Health>,
+    ) -> bool {
+        if crossed.contains(&Passed::Prop(index, self.generation())) {
+            return false;
+        }
+        if switch {
+            return !self.absent_body();
+        }
+        // Corpses lose their allegiance. The silhouette check rejects a
+        // dead slot with no intact body in either room.
+        match health {
+            Some(hp) if hp.alive() => {
+                self.direct_player_target() && (!self.opened || self.mechanical_trap())
+            }
+            Some(_) => self.kind == Kind::Creature && self.combat_target(),
+            None => false,
+        }
+    }
+}
+
 impl Flight {
     fn contact(
         &mut self,
@@ -49,16 +75,11 @@ impl Flight {
                 .filter_map(|candidate| {
                     let prop = candidate.prop.0;
                     let obj = &scene.room.objects[prop];
-                    if obj.broken || self.crossed.contains(&Passed::Prop(prop, obj.generation())) {
-                        return None;
-                    }
                     let switch = candidate.activates(obj, self.kind);
-                    let remains = candidate.remains.is_some();
-                    if !switch
-                        && (candidate.health.is_none() || (!remains && !Self::targetable(obj)))
-                    {
+                    if !obj.intercepts_round(prop, &self.crossed, switch, candidate.health) {
                         return None;
                     }
+                    let remains = candidate.remains.is_some();
                     let (center, at) =
                         candidate.sample(obj, HitArea::Silhouette, previous, self.path.pos)?;
                     Some((prop, candidate.entity, remains, switch, center, at))
@@ -125,10 +146,6 @@ impl Flight {
 
     pub(in crate::play) fn detonate_here(&mut self) -> Option<burst::Burst> {
         self.detonate(self.path.pos)
-    }
-
-    pub(in crate::play) fn targetable(obj: &crate::room::Object) -> bool {
-        obj.direct_player_target() && (!obj.opened || obj.mechanical_trap())
     }
 
     pub(in crate::play) fn direction(&self) -> Vec2 {

@@ -25,6 +25,7 @@ impl CrossingProjectile {
             let cargo = Self::take(world, entity);
             world
                 .resource_mut::<crate::play::Journey>()
+                .land
                 .queue_projectile(to, cargo);
         });
     }
@@ -439,7 +440,7 @@ fn hidden_beam_keeps_its_range_but_restarts_the_visible_segment() {
     room.tiles.fill(default());
     let west = [-1, 0, 0];
     let mut journey = crate::play::Journey::default();
-    journey.region.rooms.insert(west, room.clone());
+    journey.land.region.rooms.insert(west, room.clone());
     let mut world = World::new();
     let mut brain = Brain::default();
     Volley::primary(&data.entries["spritebot"], brain.shooter()).launch(
@@ -698,7 +699,14 @@ pub(in crate::creature) fn droplets(
                 if drop.room == journey.scene.at {
                     machine::explode(&mut commands, at, spec, drop.splash, faction, effects);
                 } else {
-                    journey.resident_explosion(drop.room, at, spec, drop.splash, faction, effects);
+                    journey.land.resident_explosion(
+                        drop.room,
+                        at,
+                        spec,
+                        drop.splash,
+                        faction,
+                        effects,
+                    );
                 }
                 commands.entity(entity).despawn();
             }
@@ -759,7 +767,7 @@ pub(in crate::creature) fn droplets(
                         ballistics::Approach::Flying if !expired && !burst => continue 'segments,
                         _ => {
                             if spec.radius > 0. {
-                                journey.resident_explosion(
+                                journey.land.resident_explosion(
                                     drop.room,
                                     shot.to,
                                     spec,
@@ -809,18 +817,15 @@ pub(in crate::creature) fn droplets(
                 };
                 let (_, player, vitals, bag, focus) = players.get(id);
                 let center = player.center(&room);
-                let dexter = if drop.precision > 0. {
-                    ballistics::dexterity(vitals, &Protection::equipped(bag, &catalog, &pip))
-                } else {
-                    0.
-                };
-                if ballistics::misses(
-                    player,
-                    drop.precision,
-                    0.,
-                    drop.start.distance(hit.at),
-                    dexter,
-                ) {
+                let protection = Protection::equipped(bag, &catalog, &pip).during(&story, id);
+                if drop.precision > 0.
+                    && !crate::play::ranged::bullet_hits(
+                        drop.precision,
+                        0.,
+                        drop.start.distance(hit.at),
+                        ballistics::projectile_dexterity(player, vitals, &protection),
+                    )
+                {
                     if spec.stream == 0 {
                         numbers.write(CombatNumber {
                             center,
@@ -832,14 +837,13 @@ pub(in crate::creature) fn droplets(
                     drop.travel.passed.push(ballistics::Passed::Player(id));
                     continue;
                 }
-                if room.protects_player() || vitals.health <= 0. || drop.damage <= 0. {
+                if room.protects_player() || !vitals.active() || drop.damage <= 0. {
                     break hit;
                 }
                 let at = hit.at;
                 if spec.effect == Some(ProjectileEffect::Psy) {
                     vitals.psychic_hit(&pip, focus);
                 }
-                let protection = Protection::equipped(bag, &catalog, &pip).during(&story, id);
                 let impact = DirectHit::projectile(
                     ballistics::damage_roll(shot.damage),
                     shot.kind,

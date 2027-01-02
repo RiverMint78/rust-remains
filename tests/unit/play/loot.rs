@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn rooms_share_loot_rolls_but_saving_does_not_spend_them() {
+    let mut host = LootRolls::with_seed(17);
+    let mut room = host.clone();
+    let mut save = host.snapshot();
+    let mut expected = fastrand::Rng::with_seed(17);
+    let first = expected.u64(..);
+    assert_eq!(save.rng().u64(..), first);
+    assert_eq!(room.rng().u64(..), first);
+    assert_eq!(host.rng().u64(..), expected.u64(..));
+}
+
 #[cfg(feature = "client")]
 #[test]
 #[ignore = "requires compiled container tables"]
@@ -33,7 +45,7 @@ fn offscreen_loot_spends_a_broken_container_and_keeps_its_ambush_local() {
         bag: &Inventory::default(),
         catalog,
     };
-    let mut rolls = LootRolls(fastrand::Rng::with_seed(10));
+    let mut rolls = LootRolls::with_seed(10);
     let mut limits = BTreeMap::new();
     let mut floor = Vec::new();
     let mut release = || {
@@ -215,10 +227,10 @@ fn duplicate_salvage_follows_the_copied_trial_loot_stream() {
         );
         bag.quantity(frag)
     };
-    let mut live = LootRolls(fastrand::Rng::with_seed(17));
-    let mut copy = LootRolls(live.0.clone());
+    let mut live = LootRolls::with_seed(17);
+    let mut copy = live.snapshot();
     let saved = settle(&mut copy);
-    assert_ne!(live.0.get_seed(), copy.0.get_seed());
+    assert_ne!(live.rng().get_seed(), copy.rng().get_seed());
     assert_eq!(saved, settle(&mut live));
 }
 
@@ -349,8 +361,17 @@ fn guests_deliver_world_items_and_borrow_keys_only_from_the_host() {
             Inventory::default(),
         ))
         .id();
-    world.run_system_once(give_host_pickups).unwrap();
-    world.run_system_once(share_host_access).unwrap();
+    world.run_system_once(party::give_host_pickups).unwrap();
+    let takes = world
+        .resource::<Messages<Trigger>>()
+        .iter_current_update_messages();
+    assert_eq!(
+        takes
+            .filter(|t| matches!(t, Trigger::Take(name, coop::GUEST) if name == "key_sewer"))
+            .count(),
+        1
+    );
+    world.run_system_once(party::share_host_access).unwrap();
     let visitor = world.get::<Inventory>(guest).unwrap();
     let owner = world.get::<Inventory>(host).unwrap();
     assert_eq!(

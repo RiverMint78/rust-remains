@@ -97,7 +97,7 @@ impl Trap {
         foot: Vec2,
         (tick, focus): (&mut loot::LootContext, &mut Focus),
     ) -> Outcome {
-        let outcome = self.outcome(skill, &mut tick.rolls.0);
+        let outcome = self.outcome(skill, &mut tick.rolls.rng());
         let notice = match (self.alarm, outcome) {
             (true, Outcome::Triggered) => "info/signalZhopa",
             (true, Outcome::Retry) => "info/signalFail",

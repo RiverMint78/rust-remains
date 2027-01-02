@@ -160,7 +160,7 @@ impl Brain {
                 *gain = (*gain + 0.05).min(1.);
                 let emitter = body.center();
                 for (index, player) in players.iter_mut().enumerate() {
-                    if player.vitals.health <= 0.
+                    if !player.vitals.active()
                         || player.senses.pacifies(self.hostility.player(*player.id))
                     {
                         continue;

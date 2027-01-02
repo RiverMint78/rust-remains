@@ -97,7 +97,7 @@ pub(in crate::play) fn repel(
     } else {
         for (entity, mut actor, stats) in &mut players {
             let center = actor.center(&room);
-            if stats.health > 0.
+            if stats.active()
                 && let Some(velocity) = blast.impulse(center, Player::MASS, actor.exertion.knocked)
             {
                 // UnitPlayer clears stun each frame. t_throw still lets the

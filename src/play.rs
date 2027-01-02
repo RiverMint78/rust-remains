@@ -11,6 +11,38 @@ use crate::{
 use avian2d::prelude::*;
 use bevy::{ecs::query::QueryData, prelude::*};
 
+/// Session data shared by the worlds that run sequentially on one clock.
+/// Keep Bevy's normal read / exclusive write access on its owning resource.
+/// A conflicting borrow is a logic error, never a reason to wait on another room.
+#[derive(Default)]
+pub struct Shared<T>(std::sync::Arc<std::sync::RwLock<T>>);
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self {
+        Self(std::sync::Arc::new(std::sync::RwLock::new(value)))
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Shared<T> {
+    #[track_caller]
+    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.0
+            .try_read()
+            .expect("session state already borrowed for writing")
+    }
+
+    #[track_caller]
+    pub fn write(&mut self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.0.try_write().expect("session state already borrowed")
+    }
+}
+
 /// Stable within a session, independent of the current room and its ECS entities.
 #[derive(Component, Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[require(
@@ -29,6 +61,18 @@ pub struct PlayerId(pub u32);
 
 impl PlayerId {
     pub const HOST: Self = Self(0);
+}
+
+/// The local audio mix follows one player, independently of AI hearing.
+#[derive(Clone, Copy, Resource)]
+pub(crate) struct Listening(pub PlayerId);
+
+/// Present only in a shared session. Gameplay can query these settings
+/// independently of the transport and the room scheduler.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PartyRules {
+    pub friendly_fire: bool,
+    pub shared_sight: bool,
 }
 
 #[derive(Component, Default)]
@@ -84,7 +128,18 @@ pub(crate) struct Falling {
     turning: bool,
 }
 
-#[derive(Component, Default)]
+#[cfg(all(feature = "client", feature = "coop"))]
+impl Falling {
+    pub(crate) fn observed(&self) -> Self {
+        Self {
+            grounded: self.grounded,
+            launched: self.launched,
+            ..default()
+        }
+    }
+}
+
+#[derive(Component, Default, Clone)]
 pub struct Pointer(pub Option<Vec2>);
 
 #[derive(QueryData)]
@@ -137,6 +192,7 @@ pub struct ItemTaken {
 pub enum PlayerEmission {
     Poison(Vec2),
     Flame(Vec2),
+    DefeatSpark(Vec2),
     Blind(Vec2),
     Blood { center: Vec2, count: u32 },
     Transform(Vec2),
@@ -187,7 +243,7 @@ pub struct TrapEffect {
 }
 
 /// A visual jolt with no effect on simulation bodies.
-#[derive(Message)]
+#[derive(Message, Clone)]
 pub struct CameraImpulse(pub Vec2);
 
 #[derive(Message)]
@@ -232,7 +288,7 @@ pub enum NumberKind {
     Regeneration,
     MagicHealth,
     Radiation,
-    Experience,
+    Experience(PlayerId),
 }
 
 /// Damage is recorded before clamping HP. Timing belongs to the simulation
@@ -301,6 +357,7 @@ pub(crate) struct RoomEffects;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RoomTransition;
 
+#[derive(Clone)]
 pub(crate) struct Notice {
     #[cfg(feature = "client")]
     pub key: std::borrow::Cow<'static, str>,
@@ -381,7 +438,7 @@ impl Focus {
     }
 }
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub struct Focus {
     pub selected: Option<Entity>,
     pub(crate) can_use: bool,
@@ -404,7 +461,7 @@ pub struct Focus {
 
 /// A passage's opening timeline keeps playing if the use key is released.
 #[cfg(feature = "client")]
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct Entering(pub std::time::Duration);
 
 #[derive(Clone, Copy)]
@@ -419,6 +476,10 @@ pub struct Work {
 
 mod finale;
 pub(crate) mod health;
+pub(crate) mod items;
+pub use items::{Maintenance, WorkAt, craft, maintain, spend_points};
+pub(crate) mod trade;
+pub use trade::Trade;
 mod transformation;
 pub mod treatment;
 mod trials;
@@ -487,8 +548,24 @@ pub(crate) use loot::Acquisition;
 pub use loot::Drop;
 use loot::collect;
 
-#[derive(Resource, Default)]
-pub struct LootRolls(pub fastrand::Rng);
+#[derive(Resource, Default, Clone)]
+pub struct LootRolls(Shared<fastrand::Rng>);
+
+impl LootRolls {
+    pub fn with_seed(seed: u64) -> Self {
+        Self(fastrand::Rng::with_seed(seed).into())
+    }
+
+    pub(crate) fn rng(&mut self) -> std::sync::RwLockWriteGuard<'_, fastrand::Rng> {
+        self.0.write()
+    }
+
+    // Rooms share one stream. Projecting a trial reward into a save must not spend it.
+    #[cfg(any(feature = "client", test))]
+    fn snapshot(&self) -> Self {
+        Self(self.0.read().clone().into())
+    }
+}
 
 #[derive(Resource, Default)]
 pub enum Loadout {
@@ -508,13 +585,25 @@ pub(crate) enum Authority {
 #[cfg(feature = "coop")]
 pub mod coop;
 
+#[cfg(feature = "client")]
+pub(crate) fn install_view(app: &mut App) {
+    spell::install(app);
+    summon::install_view(app);
+}
+
 pub struct PlayPlugin;
 impl Plugin for PlayPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<Journey>();
+        Self::install_room(app);
+    }
+}
+
+impl PlayPlugin {
+    fn install_room(app: &mut App) {
+        items::install(app);
         summon::install(app);
         boxes::install(app);
-        #[cfg(feature = "client")]
-        spell::install(app);
         #[cfg(feature = "client")]
         app.add_message::<save::Loaded>()
             .add_systems(
@@ -536,7 +625,6 @@ impl Plugin for PlayPlugin {
         app.init_resource::<crate::room::picking::Silhouettes>()
             .init_resource::<Loadout>()
             .init_resource::<LootRolls>()
-            .init_resource::<Journey>()
             .init_resource::<StoryState>()
             .init_resource::<ranged::Flights>()
             .add_message::<crate::pulse::PulseFx>()
@@ -817,6 +905,13 @@ impl Plugin for PlayPlugin {
             FixedLast,
             (
                 background.in_set(Authority::Land),
+                // Pit recoveries, including those from a sleeping neighbour,
+                // still belong to this map. Consume them before anyone leaves.
+                events::resolve
+                    .after(journey::offscreen::step)
+                    .before(quests::resolve)
+                    .before(journey::track_encounter)
+                    .run_if(events::pending),
                 (
                     quests::resolve
                         .after(journey::offscreen::step)
@@ -853,7 +948,7 @@ fn starter(
     loadout: &Loadout,
 ) -> (Inventory, Vitals) {
     let mut stats = Vitals::new(pip.physiology);
-    stats.medical = journey.campaign.base.as_deref() == Some(room.region.as_str());
+    stats.medical = journey.campaign.read().base.as_deref() == Some(room.region.as_str());
     let trained = matches!(loadout, Loadout::SkipTraining);
     if trained {
         stats.progress.perks.insert("levitation".into(), 1);
@@ -1412,10 +1507,11 @@ struct Hands {
 impl Hands {
     fn new(bag: &Inventory, stats: &Vitals, focus: &Focus) -> Self {
         let switching = bag.is_switching();
-        let unarmed =
-            !switching && bag.held().is_none() && !stats.alicorn && !stats.forced_attack();
-        #[cfg(feature = "client")]
-        let unarmed = unarmed && bag.active_paint().is_none();
+        let unarmed = !switching
+            && bag.held().is_none()
+            && bag.active_paint().is_none()
+            && !stats.alicorn
+            && !stats.forced_attack();
         Self {
             switching,
             unarmed,
@@ -1463,12 +1559,13 @@ fn prepare_control(
 ) {
     let [x, y, z] = journey.scene.at;
     let sky_above = journey
+        .land
         .region
         .skies
         .get(&journey.scene.at)
         .is_some_and(|sky| sky.outdoor)
         && !room.open_sky
-        && (room.trial.is_some() || !journey.region.rooms.contains_key(&[x, y - 1, z]));
+        && (room.trial.is_some() || !journey.land.region.rooms.contains_key(&[x, y - 1, z]));
     let strong_quake = quakes.iter().any(|q| q.unseats(journey.scene.at));
     for (mut actor, inventory, vitals, focus, mut controls, mut surfaces, mut waiting, entity) in
         &mut players
@@ -1577,7 +1674,7 @@ fn drive(
     (catalog, data): (Res<Catalog>, Res<crate::pip_data::PipData>),
     mut events: MessageWriter<MotionEvent>,
     mut kicks: MessageWriter<strike::Kick>,
-    mut players: Query<DrivenPlayer, Without<Downed>>,
+    mut players: Query<DrivenPlayer>,
 ) {
     for (
         entity,
@@ -1593,6 +1690,9 @@ fn drive(
         thrown,
     ) in &mut players
     {
+        if vitals.downed.is_some() {
+            continue;
+        }
         actor.crystal = vitals.spells.crystal > 0.;
         actor.exertion = vitals.exertion(journey.in_combat(owner));
         actor.exertion.lifted = lifted;

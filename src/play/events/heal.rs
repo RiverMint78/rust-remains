@@ -2,12 +2,13 @@
 //! It belongs to the current visit and never enters the saved inventory.
 use super::*;
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct HealBonus {
     pub center: Vec2,
     state: State,
 }
 
+#[derive(Clone)]
 enum State {
     Ready { remaining: f32, amount: f32 },
     Taken(f32),
@@ -86,7 +87,7 @@ pub(in crate::play) fn advance(
                 let (center, size) = actor.bounds(&room);
                 let half = (size + Vec2::splat(40. / TILE)) * 0.5;
                 let delta = center - bonus.center;
-                (stats.health > 0. && delta.abs().cmplt(half).all()).then_some((
+                (stats.active() && delta.abs().cmplt(half).all()).then_some((
                     delta.length_squared(),
                     id,
                     center,

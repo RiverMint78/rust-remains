@@ -28,7 +28,7 @@ pub(in crate::play) fn auto_close(
                 feedback.occupants.extend(
                     actors
                         .iter()
-                        .filter(|(_, stats)| stats.health > 0.)
+                        .filter(|(_, stats)| stats.active())
                         .map(|(actor, _)| actor.rect(&room)),
                 );
             }

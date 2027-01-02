@@ -18,7 +18,7 @@ fn location(world: &mut World, id: PlayerId) -> String {
 }
 
 fn travel(app: &mut App, target: &str, via: LandEntry) {
-    app.world_mut().resource_mut::<Journey>().travel = Some((target.into(), via));
+    app.world_mut().resource_mut::<Journey>().land.travel = Some((target.into(), via));
     app.world_mut()
         .resource_mut::<StoryState>()
         .depart_in_blackout();
@@ -34,14 +34,116 @@ fn guest_at_floor_exit() -> (App, Entity, Entity) {
     let (host, guest) = (seats[0].unwrap(), seats[guest.0 as usize].unwrap());
     let mut below = crate::creature::tests::arena();
     below.tiles.fill(default());
-    let mut land = world.resource_mut::<Journey>();
-    let [x, y, z] = land.scene.at;
-    land.region.rooms.remove(&[x - 1, y, z]);
-    land.region.rooms.insert([x, y + 1, z], below);
+    let mut journey = world.resource_mut::<Journey>();
+    let [x, y, z] = journey.scene.at;
+    journey.land.region.rooms.remove(&[x - 1, y, z]);
+    journey.land.region.rooms.insert([x, y + 1, z], below);
     let mut actor = world.get_mut::<Player>(guest).unwrap();
     actor.feet = vec2(4., 0.);
     actor.outward = Vec2::NEG_Y;
     (app, host, guest)
+}
+
+#[test]
+#[ignore = "requires the home camp"]
+fn defeat_and_cliff_rescue_run_independently_until_both_stand_up() {
+    let (mut app, host, guest) = guest_at_floor_exit();
+    let world = app.world_mut();
+    let other = world.resource::<coop::Session>().seats[2].unwrap();
+    let checkpoint = vec2(9., 3.);
+    let mut journey = world.resource_mut::<Journey>();
+    let [x, y, z] = journey.scene.at;
+    journey.land.region.rooms.remove(&[x, y + 1, z]);
+    journey.land.checkpoint = Some((journey.scene.at, checkpoint));
+    world.get_mut::<Vitals>(host).unwrap().health = 0.;
+    world.get_mut::<Vitals>(guest).unwrap().health = 37.;
+    world
+        .resource_mut::<Time<Fixed>>()
+        .advance_by(std::time::Duration::from_secs_f64(1. / 30.));
+    for tick in 1..=301 {
+        world.run_system_cached(cross).unwrap();
+        assert_eq!(world.resource::<StoryState>().defeat, 0.);
+        assert!(world.get::<Vitals>(other).unwrap().active());
+        assert_eq!(world.get::<Vitals>(guest).unwrap().health, 37.);
+        if tick == 140 || tick == 160 || tick == 210 || tick == 301 {
+            for id in [host, guest] {
+                assert_eq!(
+                    world.get::<Player>(id).unwrap().feet == checkpoint,
+                    tick >= 150
+                );
+                assert_eq!(world.get::<Vitals>(id).unwrap().active(), tick >= 299);
+            }
+            assert_eq!(world.get::<Vitals>(host).unwrap().health > 0., tick >= 200);
+        }
+    }
+    let fx = world.resource::<Messages<PlayerEmission>>();
+    assert_eq!(
+        fx.get_cursor()
+            .read(fx)
+            .filter(|e| matches!(e, PlayerEmission::DefeatSpark(_)))
+            .count(),
+        2 * 49
+    );
+}
+
+#[test]
+#[ignore = "requires the trial gallery"]
+fn recall_resets_the_host_and_any_teammate_escorted_out_of_the_trial() {
+    for alone in [true, false] {
+        let mut app = save::campaign_app();
+        travel(
+            &mut app,
+            crate::play::debug::QUEST_HALL,
+            LandEntry::Transfer(None),
+        );
+        let world = app.world_mut();
+        let mut team = vec![PlayerId::HOST];
+        if !alone {
+            team.push(CoopStart::New(default()).join(world).unwrap());
+        }
+        let journey = world.resource::<Journey>();
+        let lobby = journey.scene.at;
+        let trial = journey
+            .land
+            .region
+            .trial_destination(lobby, "tech")
+            .unwrap();
+        let entry = journey.land.region.rooms[&trial].spawn_point().unwrap();
+        let checkpoint = world
+            .get::<Player>(world.resource::<coop::Session>().seats[0].unwrap())
+            .unwrap()
+            .feet;
+        for &id in &team {
+            take_passage(
+                world,
+                id,
+                Passage {
+                    to: trial,
+                    feet: entry,
+                    arrival: Arrival::Script,
+                },
+            );
+        }
+        coop::advance(&mut app);
+        let world = app.world_mut();
+        assert_eq!(world.resource::<Journey>().scene.at, trial);
+        world.resource_mut::<Journey>().land.checkpoint = Some((lobby, checkpoint));
+        for mut player in world.query::<&mut Player>().iter_mut(world) {
+            player.stamina = 1.;
+        }
+        let host = world.resource::<coop::Session>().seats[0].unwrap();
+        world.get_mut::<Vitals>(host).unwrap().downed = Some(Downed {
+            elapsed: Downed::TRANSFER - 0.1,
+            fall: true,
+        });
+        coop::advance(&mut app);
+        let world = app.world();
+        assert_eq!(world.resource::<Journey>().scene.at, lobby);
+        for id in team {
+            let actor = world.resource::<coop::Session>().seats[id.0 as usize].unwrap();
+            assert_eq!(world.get::<Player>(actor).unwrap().stamina, 1000.);
+        }
+    }
 }
 
 #[test]
@@ -53,7 +155,7 @@ fn a_blocked_host_does_not_ground_a_guest_crossing_the_floor() {
     let mut actor = world.get_mut::<Player>(guest).unwrap();
     actor.velocity.y = -2.;
     world.run_system_cached(cross).unwrap();
-    assert_eq!(world.resource::<Journey>().transits.len(), 1);
+    assert_eq!(world.resource::<Journey>().land.transits.len(), 1);
     assert_eq!(world.get::<Player>(guest).unwrap().velocity.y, -2.);
 }
 
@@ -67,9 +169,9 @@ fn the_last_frame_of_a_boss_fight_still_blocks_guest_exits() {
     stats.health = 0.;
     world.resource_mut::<Journey>().scene.boss = Some(Entity::PLACEHOLDER);
     world.run_system_cached(cross).unwrap();
-    let land = world.resource::<Journey>();
-    assert!(!land.boss_fight());
-    assert!(land.transits.is_empty());
+    let journey = world.resource::<Journey>();
+    assert!(!journey.boss_fight());
+    assert!(journey.land.transits.is_empty());
 }
 
 #[test]
@@ -84,7 +186,7 @@ fn a_clinic_transfer_waits_for_the_guests_one_time_amulet_story() {
     move_one(app.world_mut(), guest, "mtn", &LandEntry::Checkpoint).unwrap();
     app.insert_resource(crate::story::Content::test_programs())
         .add_message::<WindowEvent>();
-    crate::story::StoryPlugin.build(&mut app);
+    crate::story::install_mouse(&mut app);
 
     // A guest can collect the boss drop while the host awaits evacuation.
     let world = app.world_mut();
@@ -93,17 +195,26 @@ fn a_clinic_transfer_waits_for_the_guests_one_time_amulet_story() {
         .get_mut::<Vitals>(host)
         .unwrap()
         .apply_injury(10_000., 7);
-    world.entity_mut(host).insert(Downed { elapsed: 149.9 });
+    world.get_mut::<Vitals>(host).unwrap().downed = Some(Downed {
+        elapsed: 149.9,
+        fall: false,
+    });
     world.write_message(Trigger::Take("amul_al".into(), guest));
     for _ in 0..320 {
         coop::advance(&mut app);
     }
     let world = app.world();
-    let land = world.resource::<Journey>();
+    let journey = world.resource::<Journey>();
     let story = world.resource::<StoryState>();
-    assert!(land.campaign.triggers.contains("take/mtn/amul_al"));
-    assert!(land.travel.is_some() && story.speaking() && !story.departed());
-    assert!(!land.campaign.triggers.contains("story_canter"));
+    assert!(
+        journey
+            .campaign
+            .read()
+            .triggers
+            .contains("take/mtn/amul_al")
+    );
+    assert!(journey.land.travel.is_some() && story.speaking() && !story.departed());
+    assert!(!journey.campaign.read().triggers.contains("story_canter"));
 
     app.world_mut()
         .write_message(WindowEvent::MouseButtonInput(MouseButtonInput {
@@ -116,9 +227,9 @@ fn a_clinic_transfer_waits_for_the_guests_one_time_amulet_story() {
     }
     let world = app.world();
     assert_eq!(world.resource::<Room>().region, Journey::HOME);
-    let land = world.resource::<Journey>();
-    assert!(land.campaign.triggers.contains("story_canter"));
-    assert!(land.land_cleared("mtn"));
+    let journey = world.resource::<Journey>();
+    assert!(journey.campaign.read().triggers.contains("story_canter"));
+    assert!(journey.campaign.read().land_cleared("mtn"));
 }
 
 #[test]
@@ -129,6 +240,7 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
     app.world_mut()
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert(format!("openland_{field}"));
     let world = app.world_mut();
@@ -140,19 +252,24 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
         let notices = &world.get::<Focus>(actor).unwrap().notices;
         assert_eq!(notices.back().unwrap().key, "info/coopTravel");
     }
+    let lobby = world.id();
+    let trader_entity = world.resource::<coop::Session>().entity(trader).unwrap();
     travel(&mut app, field, LandEntry::WorldMap);
     let world = app.world_mut();
     assert_eq!(location(world, trader), Journey::HOME);
-    let checkpoint = world.resource::<Journey>().checkpoint;
-    world.resource_mut::<Journey>().campaign.guest_travel.push((
-        scout,
-        field.into(),
-        LandEntry::Checkpoint,
-    ));
+    assert_eq!(world.resource::<Rooms>().camps[Journey::HOME].id(), lobby);
+    let checkpoint = world.resource::<Journey>().land.checkpoint;
+    world
+        .resource_mut::<Journey>()
+        .campaign
+        .write()
+        .party
+        .guest_travel
+        .push((scout, field.into(), LandEntry::Checkpoint));
     coop::advance(&mut app);
     let world = app.world_mut();
     assert_eq!(location(world, scout), field);
-    assert_eq!(world.resource::<Journey>().checkpoint, checkpoint);
+    assert_eq!(world.resource::<Journey>().land.checkpoint, checkpoint);
     let xp = |world: &mut World, id| {
         coop::with_player(world, id, |room, e| {
             room.get::<Vitals>(e).unwrap().progress.xp
@@ -160,17 +277,35 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
         .unwrap()
     };
     let before = xp(world, trader);
-    world.write_message(Experience {
-        amount: 17,
-        center: None,
-    });
+    coop::with_player(world, trader, |camp, _| {
+        camp.write_message(Experience {
+            amount: 17,
+            center: Some(Vec2::NEG_ONE),
+        });
+    })
+    .unwrap();
     coop::advance(&mut app);
     assert_eq!(xp(app.world_mut(), trader), before + 17);
+    for id in [PlayerId::HOST, scout, trader] {
+        coop::with_player(app.world_mut(), id, |room, entity| {
+            let actor = room.get::<Player>(entity).unwrap();
+            let head = actor.feet + Vec2::Y * actor.height(room.resource());
+            let hits = room.resource::<Messages<CombatNumber>>();
+            assert!(
+                hits.get_cursor()
+                    .read(hits)
+                    .filter(|hit| hit.kind == NumberKind::Experience(id) && hit.amount == 17.)
+                    .map(|hit| hit.center)
+                    .eq([head])
+            );
+        })
+        .unwrap();
+    }
     // The guest left the exit while the host was reading its dialogue.
     let world = app.world_mut();
-    let land = world.resource::<Journey>();
-    let exit = land.region.exit.unwrap();
-    assert_ne!(land.scene.at, exit);
+    let journey = world.resource::<Journey>();
+    let exit = journey.land.region.exit.unwrap();
+    assert_ne!(journey.scene.at, exit);
     let source = std::sync::Arc::new(crate::story::RoomScript {
         region: field.into(),
         at: exit,
@@ -183,9 +318,17 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
         (source.clone(), StoryCommand::UpLand),
         (source, StoryCommand::Passed),
     ]);
-    script::dispatch(world);
-    let land = world.resource::<Journey>();
-    assert!(land.campaign.runs[field].cleared && land.land_cleared(field));
+    world.run_system_cached(script::dispatch).unwrap();
+    let journey = world.resource::<Journey>();
+    assert!(journey.campaign.read().runs[field].cleared);
+    // A camp visitor sees the change before the camp runs another tick.
+    let camp = &world.resource::<Rooms>().camps[Journey::HOME];
+    assert!(
+        camp.resource::<Journey>()
+            .campaign
+            .read()
+            .land_cleared(field)
+    );
     travel(&mut app, field, LandEntry::NextFloor);
     assert_eq!(location(app.world_mut(), scout), field);
     assert_eq!(location(app.world_mut(), trader), Journey::HOME);
@@ -194,16 +337,22 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
     assert_eq!(location(world, scout), Journey::HOME);
     assert_eq!(location(world, trader), Journey::HOME);
     assert!(world.resource::<Rooms>().empty());
+    assert_eq!(world.id(), lobby);
+    assert_eq!(
+        world.resource::<coop::Session>().entity(trader),
+        Some(trader_entity)
+    );
 
     // A generated base also has a seed when the host hasn't visited it yet.
     let pi = "stable_pi";
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert(format!("openland_{pi}"));
     move_one(world, trader, pi, &LandEntry::WorldMap).unwrap();
-    let seed = world.resource::<Journey>().campaign.runs[pi].seed;
+    let seed = world.resource::<Journey>().campaign.read().runs[pi].seed;
     move_one(world, trader, Journey::HOME, &LandEntry::WorldMap).unwrap();
     move_one(world, trader, pi, &LandEntry::WorldMap).unwrap();
     // Let the home arrival's queued scripts leave the save window.
@@ -215,7 +364,7 @@ fn expedition_reuses_the_active_floor_and_leaves_camp_visitors_in_place() {
     travel(&mut app, pi, LandEntry::WorldMap);
     assert_eq!(location(app.world_mut(), trader), pi);
     assert_eq!(
-        app.world().resource::<Journey>().campaign.runs[pi].seed,
+        app.world().resource::<Journey>().campaign.read().runs[pi].seed,
         seed
     );
 }
@@ -224,13 +373,14 @@ fn camp_passages(world: &mut World, id: PlayerId) -> (Passage, Passage) {
     coop::with_player(world, id, |world, e| {
         let actor = world.get::<Player>(e).unwrap();
         let size = actor.standing_size(world.resource());
-        let land = world.resource::<Journey>();
+        let journey = world.resource::<Journey>();
         let entrance = Passage {
-            to: land.scene.at,
+            to: journey.scene.at,
             feet: actor.feet,
             arrival: Arrival::Script,
         };
-        let side = land
+        let side = journey
+            .land
             .region
             .rooms
             .iter()
@@ -245,11 +395,73 @@ fn camp_passages(world: &mut World, id: PlayerId) -> (Passage, Passage) {
 
 fn take_passage(world: &mut World, id: PlayerId, passage: Passage) {
     coop::with_player(world, id, |room, _| {
-        let mut land = room.resource_mut::<Journey>();
-        let from = land.scene.at;
-        land.transits.push(Transit { from, id, passage });
+        room.resource_mut::<Journey>().queue_crossing(id, passage);
     })
     .unwrap();
+}
+
+#[test]
+#[ignore = "requires the campaign and creature packs"]
+fn a_hidden_teammate_does_not_cancel_a_witnessed_exit() {
+    use crate::creature::tests::{alerted_walker_for, arena};
+    for host_leaves in [true, false] {
+        let (mut app, guest, _) = party();
+        let (leaver, hidden) = if host_leaves {
+            (PlayerId::HOST, guest)
+        } else {
+            (guest, PlayerId::HOST)
+        };
+        let world = app.world_mut();
+        let mut corridor = arena();
+        for tile in corridor.tiles.iter_mut().skip(3).step_by(8) {
+            tile.solid = true;
+        }
+        let from = [90, 0, 0];
+        let to = [91, 0, 0];
+        let mut map = world.resource_mut::<Journey>();
+        map.land.region.rooms.insert(from, corridor);
+        map.land.region.rooms.insert(to, arena());
+        for (id, x) in [(hidden, 1.), (leaver, 7.)] {
+            take_passage(
+                world,
+                id,
+                Passage {
+                    to: from,
+                    feet: vec2(x, 1.),
+                    arrival: Arrival::Script,
+                },
+            );
+        }
+        coop::advance(&mut app);
+        let world = app.world_mut();
+        let mut obj = crate::content::LIBRARIES["random_plant"].encounters["tarakan"].clone();
+        obj.enabled = true;
+        obj.initialize_unit(None);
+        let (brain, resistance) = alerted_walker_for(
+            &world.resource::<CreatureData>().entries[&obj.id].stats,
+            leaver,
+        );
+        let pos = Position(vec2(5., 1. + obj.size[1] * 0.5));
+        world.spawn((Prop(0), pos, Health(obj.hp), brain, resistance));
+        world.resource_mut::<Room>().objects.push(obj);
+        let actor = world.resource::<coop::Session>().entity(leaver).unwrap();
+        world.get_mut::<Player>(actor).unwrap().outward = Vec2::X;
+        world.run_system_cached(cross).unwrap();
+        settle(world);
+        handover(world);
+        coop::with_player(world, leaver, |room, _| {
+            assert_eq!(room.resource::<Journey>().scene.at, to);
+        })
+        .unwrap();
+        let followed = (0..crate::SIMULATION_HZ * 3).any(|_| {
+            coop::advance(&mut app);
+            coop::with_player(app.world_mut(), leaver, |room, _| {
+                room.query::<&Brain>().iter(room).any(Brain::pursuer)
+            })
+            .unwrap()
+        });
+        assert!(followed, "the pursuer never reached {leaver:?}");
+    }
 }
 
 #[test]
@@ -328,6 +540,19 @@ fn a_host_round_trip_keeps_guests_and_props_in_their_occupied_rooms() {
         })
     };
     let expected = xp(app.world_mut()).map(|v| v + 13);
+    let species = app.world().resource::<PipData>().bestiary[0].id.clone();
+    let defeats = |world: &World| {
+        world
+            .resource::<Journey>()
+            .campaign
+            .read()
+            .defeats
+            .get(&species)
+            .copied()
+            .unwrap_or_default()
+    };
+    let expected_kills = defeats(app.world()) + 1;
+    app.world_mut().write_message(quests::Change::Bestiary(0));
     app.world_mut().write_message(Experience {
         amount: 13,
         center: None,
@@ -347,6 +572,7 @@ fn a_host_round_trip_keeps_guests_and_props_in_their_occupied_rooms() {
         .unwrap();
         assert_eq!(residents(app.world_mut()), before);
         assert_eq!(xp(app.world_mut()), expected);
+        assert_eq!(defeats(app.world()), expected_kills);
         if passage.to == side.to {
             // Entry triggers block export while they are still queued.
             for _ in 0..3 {
@@ -377,9 +603,76 @@ fn pit_recovery_counts_once_when_the_last_player_leaves() {
     for _ in 0..3 {
         coop::advance(&mut app);
     }
-    let land = app.world().resource::<Journey>();
-    assert_eq!(land.scene.at, side.to);
-    assert_eq!(land.trigger_value("book_cm"), 1);
+    let journey = app.world().resource::<Journey>();
+    assert_eq!(journey.scene.at, side.to);
+    assert_eq!(journey.trigger_value("book_cm"), 1);
+}
+
+#[test]
+#[ignore = "requires the home camp and factory"]
+fn failed_camp_capture_preserves_the_live_world_until_a_successful_departure() {
+    let (mut app, visitor, scout) = party();
+    let field = "random_plant";
+    app.world_mut()
+        .resource_mut::<Journey>()
+        .campaign
+        .write()
+        .triggers
+        .insert(format!("openland_{field}"));
+    travel(&mut app, field, LandEntry::WorldMap);
+    let world = app.world_mut();
+    move_one(world, scout, field, &LandEntry::Checkpoint).unwrap();
+    let home = Journey::HOME;
+    let (identity, name, station, at) = coop::with_player(world, visitor, |camp, _| {
+        let identity = camp.id();
+        let at = camp.resource::<Journey>().scene.at;
+        let mut room = camp.resource_mut::<Room>();
+        let station = room
+            .objects
+            .iter()
+            .position(|o| o.kind == Kind::Station && o.interactive)
+            .unwrap();
+        room.objects[station].interactive = false;
+        (identity, std::mem::take(&mut room.name), station, at)
+    })
+    .unwrap();
+    move_one(world, visitor, field, &LandEntry::Checkpoint).unwrap();
+    let tick = coop::tick(&world.resource::<Rooms>().camps[home]);
+    coop::advance(&mut app);
+    let world = app.world_mut();
+    assert_eq!(coop::tick(&world.resource::<Rooms>().camps[home]), tick);
+    move_one(world, visitor, home, &LandEntry::WorldMap).unwrap();
+    coop::with_player(world, visitor, |camp, _| {
+        assert_eq!(camp.id(), identity);
+        let mut room = camp.resource_mut::<Room>();
+        assert!(!room.objects[station].interactive);
+        room.name = name;
+    })
+    .unwrap();
+    move_one(world, visitor, field, &LandEntry::Checkpoint).unwrap();
+    assert!(world.resource::<Rooms>().camps.is_empty());
+    // The host finishes a dialogue after its source camp was archived.
+    let field_power = world.resource::<Room>().power();
+    let source = crate::story::RoomScript {
+        region: home.into(),
+        at,
+        request: StoryRequest::Script {
+            id: "blackout".into(),
+            owner: String::new(),
+        },
+    };
+    world
+        .resource_mut::<StoryState>()
+        .room_commands
+        .push((source.into(), StoryCommand::PowerOff));
+    coop::advance(&mut app);
+    let world = app.world_mut();
+    assert_eq!(world.resource::<Room>().power(), field_power);
+    move_one(world, visitor, home, &LandEntry::WorldMap).unwrap();
+    coop::advance(&mut app);
+    let room = app.world().resource::<Rooms>().camps[home].resource::<Room>();
+    assert!(!room.objects[station].interactive);
+    assert_eq!(room.power(), Some(crate::room::GridPower::Off));
 }
 
 #[test]
@@ -390,6 +683,7 @@ fn the_last_visitor_leaves_the_lobby_but_the_camp_keeps_running() {
     app.world_mut()
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert(format!("openland_{field}"));
     travel(&mut app, field, LandEntry::WorldMap);
@@ -406,8 +700,14 @@ fn the_last_visitor_leaves_the_lobby_but_the_camp_keeps_running() {
     move_one(world, scout, Journey::HOME, &LandEntry::WorldMap).unwrap();
     coop::advance(&mut app);
     let world = app.world_mut();
+    world.resource_mut::<StoryState>().fail_finale();
+    let camp = &world.resource::<Rooms>().camps[Journey::HOME];
+    let sibling = &camp.resource::<Rooms>().live[&entrance.to];
+    assert!(!sibling.contains_resource::<Journey>());
+    assert_eq!(sibling.resource::<RoomState>().at, entrance.to);
     for (seat, at) in [(visitor, side.to), (scout, entrance.to)] {
         let view = coop::snapshot_for(world, seat).unwrap();
+        assert!(view.ended);
         assert_eq!(view.at, at);
         assert_eq!(view.tick, coop::tick(world));
     }
@@ -426,9 +726,13 @@ fn the_host_opens_the_trial_and_settles_the_remaining_prize_once() {
         .join(app.world_mut())
         .unwrap();
     let host = PlayerId::HOST;
-    let land = app.world().resource::<Journey>();
-    let lobby = land.scene.at;
-    let trial = land.region.trial_destination(lobby, "tech").unwrap();
+    let journey = app.world().resource::<Journey>();
+    let lobby = journey.scene.at;
+    let trial = journey
+        .land
+        .region
+        .trial_destination(lobby, "tech")
+        .unwrap();
     let gate = app
         .world()
         .resource::<Room>()
@@ -455,10 +759,10 @@ fn the_host_opens_the_trial_and_settles_the_remaining_prize_once() {
     };
     let enter = |app: &mut App, id, slot| {
         coop::with_player(app.world_mut(), id, |world, entity| {
-            world.resource_scope(|world, mut land: Mut<Journey>| {
+            world.resource_scope(|world, mut journey: Mut<Journey>| {
                 let room = world.resource::<Room>();
                 let size = world.get::<Player>(entity).unwrap().size(room);
-                assert!(land.use_door(room, slot, id, size));
+                assert!(journey.use_door(room, slot, id, size));
             });
         })
         .unwrap();
@@ -528,10 +832,7 @@ fn fallen_finale_guest_watches_without_rewards_until_the_form_ends() {
     let before = stats.progress.xp;
     coop::advance(&mut app);
     let world = app.world_mut();
-    assert_eq!(
-        world.resource::<coop::Session>().observing(guest),
-        PlayerId::HOST
-    );
+    assert_eq!(coop::observing(world, guest), PlayerId::HOST);
     assert!(coop::snapshot(world).actor(guest).is_none());
     assert!(coop::with_player(world, guest, |_, _| ()).is_none());
     assert!(coop::watch(world, guest, other));
@@ -589,18 +890,16 @@ fn spectators_follow_another_room_without_borrowing_the_actor() {
     let view = coop::snapshot_for(world, viewer).unwrap();
     assert_eq!(view.at, side.to);
     assert!(view.actor(scout).is_some() && view.actor(viewer).is_none());
+    take_passage(world, PlayerId::HOST, side);
+    coop::advance(&mut app);
+    let world = app.world_mut();
+    assert_eq!(coop::observing(world, viewer), scout);
     assert!(coop::cycle_observer(world, viewer, true));
-    assert_eq!(
-        world.resource::<coop::Session>().observing(viewer),
-        PlayerId::HOST
-    );
+    assert_eq!(coop::observing(world, viewer), PlayerId::HOST);
     assert!(coop::cycle_observer(world, viewer, false));
-    assert_eq!(world.resource::<coop::Session>().observing(viewer), scout);
+    assert_eq!(coop::observing(world, viewer), scout);
     assert!(coop::leave(world, scout));
-    assert_eq!(
-        world.resource::<coop::Session>().observing(viewer),
-        PlayerId::HOST
-    );
+    assert_eq!(coop::observing(world, viewer), PlayerId::HOST);
     assert!(coop::resume(world, viewer));
     assert!(coop::snapshot(world).actor(viewer).is_some());
 }
@@ -608,30 +907,29 @@ fn spectators_follow_another_room_without_borrowing_the_actor() {
 #[test]
 #[ignore = "requires the factory and campaign inventory"]
 fn guest_shortcuts_work_in_an_occupied_camp() {
-    use crate::inventory::quick::{QuickItems, QuickSlot};
+    use crate::inventory::quick::QuickSlot;
     let (mut app, guest, _) = party();
     let world = app.world_mut();
     let catalog = world.resource::<Catalog>();
     let data = world.resource::<PipData>();
-    let items = QuickItems::resolve(catalog, data).unwrap();
     let selected = catalog
         .find(GoodKind::Item, &data.quick_items[0].id, 0)
         .unwrap();
     let potion = catalog.find(GoodKind::Item, "pot1", 0).unwrap();
+    let mut quick = QuickSlot::default();
+    quick.pickup(world.resource(), selected, 0.);
     coop::with_player(world, guest, |room, e| {
-        room.get_mut::<QuickSlot>(e)
-            .unwrap()
-            .pickup(&items, selected, 0.);
+        room.entity_mut(e).insert(quick);
         let mut bag = room.get_mut::<Inventory>(e).unwrap();
         bag.add_stack(selected, 1);
         bag.add_stack(potion, 1);
         assert!(bag.bind_shortcut(potion, 7));
     })
     .unwrap();
-    world.insert_resource(items);
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert("openland_random_plant".into());
     travel(&mut app, "random_plant", LandEntry::WorldMap);
@@ -691,6 +989,7 @@ fn a_guest_invests_and_crafts_with_their_own_supplies_while_the_host_explores() 
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert("openland_random_plant".into());
     travel(&mut app, "random_plant", LandEntry::WorldMap);

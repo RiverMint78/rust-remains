@@ -45,7 +45,9 @@ impl Menu {
         let options = Some((Target::Section(Section::Options), "opt3"));
         let controls = Some((Target::Section(Section::Controls), "opt4"));
         let log = (self.mode == MenuMode::Game).then_some((Target::Section(Section::Log), "opt5"));
-        [load, save, options, controls, log]
+        // Leave the file picker and the selected slot's action in the footer.
+        let back = self.browsing_saves().then(|| self.return_title());
+        [load, save, options, controls, log, back]
             .into_iter()
             .enumerate()
             .filter_map(|(i, tab)| {

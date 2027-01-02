@@ -1,17 +1,28 @@
 //! PipPageVend repairs the selected row immediately, including partial
 //! payment. A quote carries the same ratio for pricing and restoring HP.
 use super::*;
+use crate::play::summon::pet::Kind as Pet;
 
 // PipPageVend.repOwl is a price per HP, independent of the item's
 // purchase price. The owl can recover fractional HP with a partial payment.
 const OWL_RATE: u32 = 2;
 
-pub(in crate::pip) enum RepairQuote {
+pub(crate) enum RepairQuote {
     Gear(Repair),
     Owl { hp: f32, max: f32, rate: u64 },
 }
 
 impl RepairQuote {
+    #[cfg(feature = "client")]
+    pub(crate) fn listed_value(&self) -> Option<u32> {
+        match self {
+            Self::Gear(gear) => (gear.hp < gear.max).then_some(gear.value),
+            // Vendors show the owl even at full HP, with a zero bill.
+            Self::Owl { max, .. } => Some(max.round() as u32 * OWL_RATE),
+        }
+    }
+
+    #[cfg(feature = "client")]
     pub fn condition(&self) -> f32 {
         match *self {
             Self::Gear(ref gear) => gear.hp as f32 / gear.max as f32,
@@ -29,11 +40,11 @@ impl RepairQuote {
     }
 }
 
-pub(in crate::pip) struct Repair {
+pub(crate) struct Repair {
     hp: u32,
     max: u32,
     value: u32,
-    numerator: u64,
+    rate: u64,
     denominator: u64,
 }
 
@@ -45,13 +56,17 @@ impl Repair {
             hp,
             max,
             value,
-            numerator: u64::from(value) * rate,
+            rate,
             denominator: u64::from(max) * CAP * if armor { 2 } else { 1 },
         }
     }
 
+    fn numerator(&self) -> u64 {
+        u64::from(self.value) * self.rate
+    }
+
     pub fn bill(&self) -> u32 {
-        (u64::from(self.max - self.hp) * self.numerator).div_ceil(self.denominator) as u32
+        (u64::from(self.max - self.hp) * self.numerator()).div_ceil(self.denominator) as u32
     }
 
     fn payment(&self, caps: u32) -> (u32, u32) {
@@ -59,20 +74,20 @@ impl Repair {
         if paid == 0 {
             return (0, 0);
         }
-        let points = (u64::from(paid) * self.denominator).div_ceil(self.numerator);
+        let points = (u64::from(paid) * self.denominator).div_ceil(self.numerator());
         (paid, points.min(u64::from(self.max - self.hp)) as u32)
     }
 }
 
 impl Trade {
-    pub(in crate::pip) fn repair_quote(
+    pub(crate) fn repair_quote(
         &self,
-        c: &Content,
+        c: &ItemData,
         bag: &Inventory,
         stats: &Vitals,
         id: Id,
     ) -> Option<RepairQuote> {
-        if self.tab != Tab::Repair {
+        if self.shop != Shop::Repair {
             return None;
         }
         let entry = c.entry(id);
@@ -100,39 +115,13 @@ impl Trade {
         )))
     }
 
-    pub(super) fn repair_rows(
-        &self,
-        c: &Content,
-        bag: &Inventory,
-        stats: &Vitals,
-        rows: &mut Vec<Id>,
-    ) {
-        // Sort on the equipment value, not the bill. Completed rows stay
-        // put until the next page visit, so a second click cannot buy a
-        // repair on the next item by mistake.
-        let mut damaged = c
-            .owned_owl(bag)
-            .into_iter()
-            .chain(bag.gear().map(|(id, _)| id))
-            .filter_map(|id| {
-                let value = match self.repair_quote(c, bag, stats, id)? {
-                    RepairQuote::Gear(gear) => (gear.hp < gear.max).then_some(gear.value)?,
-                    // Vendors show the owl even at full HP, with a zero bill.
-                    RepairQuote::Owl { max, .. } => max.round() as u32 * OWL_RATE,
-                };
-                Some((value, id))
-            })
-            .collect::<Vec<_>>();
-        damaged.sort_by_key(|&(value, _)| value);
-        rows.extend(damaged.into_iter().map(|(_, id)| id));
-    }
-
-    pub(super) fn repair(
-        &self,
-        c: &Content,
+    pub(crate) fn pay_repair(
+        &mut self,
+        c: &ItemData,
         bag: &mut Inventory,
         stats: &mut Vitals,
         id: Id,
+        commands: &mut Commands,
     ) -> u32 {
         let Some(quote) = self.repair_quote(c, bag, stats, id) else {
             return 0;
@@ -162,7 +151,9 @@ impl Trade {
                 paid
             }
         };
-        bag.remove_up_to(money, paid)
+        let paid = bag.remove_up_to(money, paid);
+        self.collect(paid, commands);
+        paid
     }
 }
 

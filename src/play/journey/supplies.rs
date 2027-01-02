@@ -11,23 +11,14 @@ impl Journey {
 
     pub(in crate::play) fn discovered(&self, region: &str) -> bool {
         self.campaign
+            .read()
             .triggers
             .contains(&Self::discovery_key(region, self.scene.at))
     }
 
-    #[cfg(feature = "client")]
-    pub(in crate::play) fn reset_floor_stock(&mut self, region: &str) {
-        Self::clear_floor(
-            &mut self.campaign.vendors,
-            &mut self.campaign.triggers,
-            region,
-        );
-        self.scene.last_spotted = None;
-    }
-
-    #[cfg(feature = "client")]
+    #[cfg(any(feature = "client", test))]
     pub(in crate::play) fn clear_floor(
-        vendors: &mut crate::pip::VendorLedger,
+        vendors: &mut crate::play::trade::VendorLedger,
         triggers: &mut BTreeSet<String>,
         region: &str,
     ) {
@@ -42,7 +33,7 @@ impl Journey {
         active: &Room,
         live: impl IntoIterator<Item = ActivePropItem<'a, 's>>,
     ) -> bool {
-        if !self.campaign.runs.contains_key(&active.region) {
+        if !self.campaign.read().runs.contains_key(&active.region) {
             return true;
         }
         // Live health is copied to Room only on departure. A floor exit
@@ -64,6 +55,7 @@ impl Journey {
         let mut budget = 0_u64;
         let mut earned = 0_u64;
         for (key, room) in self
+            .land
             .region
             .rooms
             .iter()
@@ -76,7 +68,7 @@ impl Journey {
                 }
                 // Transfers leave the original budget in place. Only the
                 // current slot can report a defeat, even for a moved corpse.
-                if key[2] == 0 && !self.traffic.origins.contains_key(&(*key, index)) {
+                if key[2] == 0 && !self.land.traffic.origins.contains_key(&(*key, index)) {
                     budget += xp;
                 }
                 if unit.kind == Kind::Creature && matches!(unit.placement, BodyPlacement::Fallen) {
@@ -105,14 +97,12 @@ impl Journey {
         stats: &Vitals,
     ) -> bool {
         let key = format!("refill/{}", room.region);
-        if self.campaign.triggers.contains(&key) || !self.earned_refill(room, live) {
+        if self.campaign.read().triggers.contains(&key) || !self.earned_refill(room, live) {
             return false;
         }
-        self.campaign.triggers.insert(key);
-        #[cfg(feature = "client")]
-        self.campaign.vendors.refill(data, stats);
-        #[cfg(not(feature = "client"))]
-        let _ = (data, stats);
+        let mut campaign = self.campaign.write();
+        campaign.triggers.insert(key);
+        campaign.vendors.refill(data, stats);
         // Game.refillVendors replaces Velvet's allowance with Pers.goodHp.
         // The invisible stack persists between visits just like medical gel.
         let kindness = catalog
@@ -121,22 +111,20 @@ impl Journey {
         bag.remove_up_to(kindness, u32::MAX);
         bag.add_stack(kindness, 1000);
         // Game.refillVendors releases merchandise promised on the next shipment.
-        let ready: Vec<_> = self
-            .campaign
+        let ready: Vec<_> = campaign
             .triggers
             .iter()
             .filter_map(|flag| flag.strip_suffix("=wait").map(str::to_owned))
             .collect();
         for id in ready {
-            self.campaign.triggers.remove(&format!("{id}=wait"));
-            self.campaign.triggers.insert(id);
+            campaign.triggers.remove(&format!("{id}=wait"));
+            campaign.triggers.insert(id);
         }
         true
     }
 }
 
 #[test]
-#[cfg(feature = "client")]
 #[ignore = "requires compiled expedition libraries"]
 fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     let factory = &crate::content::LIBRARIES["random_plant"];
@@ -147,9 +135,9 @@ fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     let mut run = factory.start(1, 0);
     run.seed = 17;
     let (mut journey, mut room) = Journey::enter(factory.build(&run).unwrap(), None).unwrap();
-    let enemy = journey.region.encounters["molerat"].clone();
+    let enemy = journey.land.region.encounters["molerat"].clone();
     assert!(enemy.xp > 0 && enemy.hp > 0.);
-    journey.region.rooms.clear();
+    journey.land.region.rooms.clear();
     // One corpse and one live resident crossed into the current room.
     let from = [journey.scene.at[0] + 1, journey.scene.at[1], 0];
     let mut neighbor = room.clone();
@@ -158,13 +146,18 @@ fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     room.objects = vec![enemy; 8];
     for (i, source) in neighbor.objects.iter_mut().enumerate() {
         journey
+            .land
             .traffic
             .install(&mut room, journey.scene.at, (from, i), source.clone());
         source.placement = BodyPlacement::Fallen;
         source.enabled = false;
     }
-    journey.region.rooms.insert(from, neighbor);
-    journey.campaign.triggers.insert("pending=wait".into());
+    journey.land.region.rooms.insert(from, neighbor);
+    journey
+        .campaign
+        .write()
+        .triggers
+        .insert("pending=wait".into());
     assert!(!journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 0);
     // A late spawn leaves only nine residents in the budget.
@@ -184,8 +177,12 @@ fn restock_needs_more_than_a_tenth_and_runs_once_per_floor() {
     assert_eq!(bag.remove_up_to(kindness, 400), 400);
     assert!(!journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 600);
-    assert!(journey.campaign.triggers.contains("pending"));
-    journey.reset_floor_stock(&room.region);
+    assert!(journey.campaign.read().triggers.contains("pending"));
+    {
+        let mut game = journey.campaign.write();
+        let game = &mut *game;
+        Journey::clear_floor(&mut game.vendors, &mut game.triggers, &room.region);
+    }
     assert!(journey.restock(&room, [], catalog, data, &mut bag, &stats));
     assert_eq!(bag.quantity(kindness), 1000);
 }

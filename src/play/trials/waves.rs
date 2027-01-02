@@ -109,7 +109,7 @@ pub fn tick(
             &journey,
             index,
             difficulty,
-            &mut rolls.0,
+            &mut rolls.rng(),
         );
     }
 }
@@ -138,7 +138,7 @@ fn release(
             .copied()
             .unwrap_or_else(|| gates[rng.usize(..gates.len())]);
         let id = member.roll(difficulty, rng);
-        let mut obj = journey.region.encounters[id.as_ref()].clone();
+        let mut obj = journey.land.region.encounters[id.as_ref()].clone();
         obj.code = format!("wave/{index}/{slot}");
         obj.summoned = true;
         let actor = obj.actor.as_mut().unwrap();
@@ -238,8 +238,8 @@ fn wave_trials_wait_for_earlier_survivors_and_unlock_once() {
         .room
         .clone();
     let mut journey = Journey::default();
-    journey.region.encounters = book.encounters.clone();
-    prepare(&mut room, &journey.campaign.triggers);
+    journey.land.region.encounters = book.encounters.clone();
+    prepare(&mut room, &journey.campaign.read().triggers);
     let door = room.objects.iter().position(|o| o.uid == "begin").unwrap();
     let first = room.objects.len();
     let mut world = trial_world(game, room, journey);
@@ -301,6 +301,7 @@ fn wave_trials_wait_for_earlier_survivors_and_unlock_once() {
         world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains(&format!("prob_{id}"))
     );
@@ -327,8 +328,8 @@ fn wave_retry_reuses_slots_without_replacing_a_visitor() {
         .room
         .clone();
     let mut journey = Journey::default();
-    journey.region.encounters = book.encounters.clone();
-    prepare(&mut room, &journey.campaign.triggers);
+    journey.land.region.encounters = book.encounters.clone();
+    prepare(&mut room, &journey.campaign.read().triggers);
     let mut world = World::new();
     let mut rng = fastrand::Rng::with_seed(17);
     let authored = room.objects.len();
@@ -341,7 +342,7 @@ fn wave_retry_reuses_slots_without_replacing_a_visitor() {
     // A later arrival can sit between two temporary waves. Its Prop and
     // all dormant references to it must survive reset and another release.
     let persistent = room.objects.len();
-    let mut visitor = journey.region.encounters["bloodwing"].clone();
+    let mut visitor = journey.land.region.encounters["bloodwing"].clone();
     visitor.code = "visitor".into();
     room.objects.push(visitor);
     room.objects.push(room.objects[authored].clone());

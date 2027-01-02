@@ -5,22 +5,24 @@ mod cinema;
 mod clinic;
 #[cfg(feature = "client")]
 pub(crate) use actor::Revealed;
+#[cfg(all(feature = "client", feature = "coop"))]
+pub(crate) use actor::{Ally, Flight, Greeting};
 pub(crate) use actor::{Intangible, actor_present};
 pub mod data;
 pub use data::{ActorAction, GroupAction, StoryCommand};
 #[cfg(feature = "client")]
 mod view;
 #[cfg(all(feature = "client", feature = "coop"))]
-pub(crate) use view::StoryView;
+pub(crate) use view::lesson::collect as collect_lessons;
 #[cfg(feature = "client")]
-pub(crate) use view::{lesson::Lessons, player_name};
+pub(crate) use view::{StoryView, lesson::Lessons, player_name};
 
 use crate::{
     catalog::Catalog,
     content::Pack,
     inventory::Inventory,
     options::GameOptions,
-    play::{Journey, PlayerId},
+    play::{Downed, Journey, PlayerId},
     progression::Progress,
     room::{Clip, Effect, REFERENCE_HZ},
 };
@@ -50,10 +52,10 @@ pub struct RoomScript {
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoryStep;
 
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub(crate) struct Content {
-    programs: Programs,
-    pub(crate) texts: Texts,
+    programs: crate::content::Table<Programs>,
+    pub(crate) texts: crate::content::Table<Texts>,
 }
 
 impl StoryCommand {
@@ -112,7 +114,7 @@ impl Content {
         let speaker = self.programs.speakers.get(actor)?;
         let armor = inventory.worn().map(|id| catalog.get(id).name.as_ref());
         let barter = progress.rank("barter");
-        let flags = &journey.campaign.triggers;
+        let flags = &journey.campaign.read().triggers;
         speaker.conversations.iter().find(|c| {
             progress.level >= c.level
                 && barter >= c.barter
@@ -181,6 +183,7 @@ impl Content {
     }
 }
 
+#[derive(Clone)]
 struct Running {
     origin: Option<Arc<RoomScript>>,
     script: String,
@@ -204,6 +207,7 @@ impl Wait {
     }
 }
 
+#[derive(Clone)]
 struct Caption {
     id: String,
     index: usize,
@@ -211,7 +215,7 @@ struct Caption {
     age: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Hint {
     id: String,
     down: bool,
@@ -230,6 +234,7 @@ impl Hint {
     }
 }
 
+#[derive(Clone)]
 struct Animation {
     motion: Motion,
     frame: usize,
@@ -237,12 +242,61 @@ struct Animation {
 }
 
 impl Motion {
+    fn sample(self, phase: f32, t: f32) -> (Clip, f32) {
+        let (clip, len) = self.clip();
+        (
+            clip,
+            crate::motion::control_phase(phase, t).clamp(0., (len - 1) as f32),
+        )
+    }
+
     fn clip(self) -> (Clip, usize) {
         // Actual body lengths of the two supplied actor timelines.
         match self {
             Motion::Die => (Clip::Die, 40),
             Motion::Res => (Clip::Res, 98),
         }
+    }
+}
+
+impl Downed {
+    pub(crate) fn pose(self, t: f32) -> (Clip, f32) {
+        if self.elapsed < Self::REVIVE {
+            Motion::Die.sample(self.elapsed, t)
+        } else {
+            Motion::Res.sample(self.elapsed - Self::REVIVE, t)
+        }
+    }
+
+    // UnitPlayer.animate fades the body at t_work 120..70, then
+    // Land.gotoCheckPoint restores its opacity behind the curtain.
+    #[cfg(feature = "client")]
+    pub(crate) fn opacity(self) -> f32 {
+        if self.elapsed >= Self::TRANSFER {
+            1.
+        } else {
+            ((135. - self.elapsed) / 50.).clamp(0., 1.)
+        }
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn light(self) -> Vec2 {
+        let strength = if self.elapsed >= 135. {
+            0.
+        } else {
+            (self.elapsed - 35.).clamp(0., 49.)
+        };
+        vec2(strength, self.opacity())
+    }
+
+    #[cfg(feature = "client")]
+    fn blackout(self) -> f32 {
+        let alpha = if self.elapsed < Self::TRANSFER {
+            (self.elapsed - 100.) * 0.022
+        } else {
+            1. - (self.elapsed - Self::TRANSFER) * 0.04
+        };
+        alpha.clamp(0., 1.)
     }
 }
 
@@ -299,6 +353,28 @@ impl Default for StoryState {
 
 impl StoryState {
     const DEPARTURE_STEP: f32 = 0.015;
+
+    // Copy visible playback only. Requests, delayed room commands and
+    // pending clicks always stay on the campaign clock.
+    #[cfg(all(feature = "client", feature = "coop"))]
+    pub(crate) fn observe(&self, view: &mut Self) {
+        view.control = self.control;
+        view.hud = self.hud;
+        view.defeat = self.defeat;
+        view.memorial = self.memorial;
+        view.phase = self.phase;
+        view.black = self.black;
+        view.fade = self.fade;
+        view.scene_color = self.scene_color;
+        view.departure = self.departure;
+        view.animation.clone_from(&self.animation);
+        view.hint.clone_from(&self.hint);
+        view.caption.clone_from(&self.caption);
+        view.running.clone_from(&self.running);
+        view.camera_target.clone_from(&self.camera_target);
+        view.cinema.clone_from(&self.cinema);
+        view.revision = self.revision;
+    }
 
     // The tutorial's first area script owns both the fade and the HUD unlock.
     // The title can disappear before the first fixed step runs that script.
@@ -398,23 +474,23 @@ impl StoryState {
         self.pose_at(1.).map(|(clip, frame)| (clip, frame as usize))
     }
 
+    pub(crate) fn defeat_clock(&self) -> Option<Downed> {
+        (self.defeat > 0.).then_some(Downed {
+            elapsed: self.defeat,
+            fall: false,
+        })
+    }
+
     pub(crate) fn pose_at(&self, t: f32) -> Option<(Clip, f32)> {
-        let (motion, phase) = if self.defeat >= 200. {
-            (Motion::Res, self.defeat - 200.)
-        } else if self.defeat > 0. {
-            (Motion::Die, self.defeat)
+        if let Some(clock) = self.defeat_clock() {
+            return Some(clock.pose(t));
+        }
+        let a = self.animation.as_ref()?;
+        Some(if a.hold {
+            (a.motion.clip().0, a.frame as f32)
         } else {
-            let a = self.animation.as_ref()?;
-            if a.hold {
-                return Some((a.motion.clip().0, a.frame as f32));
-            }
-            (a.motion, a.frame as f32 + self.phase)
-        };
-        let (clip, len) = motion.clip();
-        Some((
-            clip,
-            crate::motion::control_phase(phase, t).clamp(0., (len - 1) as f32),
-        ))
+            a.motion.sample(a.frame as f32 + self.phase, t)
+        })
     }
 
     #[cfg(feature = "client")]
@@ -446,36 +522,12 @@ impl StoryState {
         self.control_locked() || self.black >= 1.
     }
 
-    // UnitPlayer.animate starts with t_work=205. The light peaks at 120,
-    // the body fades down to 70. Land.gotoCheckPoint restores its alpha.
-    #[cfg(feature = "client")]
-    pub(crate) fn defeat_opacity(&self) -> f32 {
-        if self.defeat >= 150. {
-            1.
-        } else {
-            ((135. - self.defeat) / 50.).clamp(0., 1.)
-        }
-    }
-
-    #[cfg(feature = "client")]
-    pub(crate) fn defeat_light(&self) -> f32 {
-        if self.defeat >= 135. {
-            0.
-        } else {
-            (self.defeat - 35.).clamp(0., 49.)
-        }
-    }
-
     #[cfg(feature = "client")]
     fn blackout(&self) -> f32 {
         if self.memorial {
             return 0.;
         }
-        let death_alpha = if self.defeat < 150. {
-            (self.defeat - 100.) * 0.022
-        } else {
-            1. - (self.defeat - 150.) * 0.04
-        };
+        let death_alpha = self.defeat_clock().map_or(0., Downed::blackout);
         let exit = self
             .departure
             .map_or(0., |a| a + Self::DEPARTURE_STEP * self.phase);
@@ -717,6 +769,32 @@ pub(crate) fn install_mouse(app: &mut App) {
         .add_systems(PreUpdate, mouse);
 }
 
+// The layout belongs to the host's own view. Validate the request against the
+// live caption, including clicks issued before another frame has been drawn.
+#[cfg(all(feature = "coop", feature = "client"))]
+pub(crate) fn trial_click(
+    source: &mut World,
+    view: &mut World,
+    event: &WindowEvent,
+    mut cursor: Option<Vec2>,
+) -> bool {
+    if source.resource::<Time<Virtual>>().is_paused() {
+        return false;
+    }
+    let mut state = source.resource_mut::<StoryState>();
+    if !matches!(
+        state.caption.as_ref().map(|c| c.wait),
+        Some(Wait::Trial { revealed: false })
+    ) {
+        return false;
+    }
+    let mut button = bevy::ecs::system::SystemState::<view::trial::HelpButton>::new(view);
+    button
+        .get(view)
+        .unwrap()
+        .consume(&mut state, event, &mut cursor)
+}
+
 fn mouse(
     #[cfg(feature = "client")] capture: Option<Res<crate::input::UiCapture>>,
     mut events: MessageReader<WindowEvent>,
@@ -771,11 +849,11 @@ pub(crate) fn play(
     mut requests: MessageReader<StoryRequest>,
     levels: Option<MessageReader<crate::play::LevelUp>>,
     (journey, room): (Option<Res<Journey>>, Option<Res<crate::room::Room>>),
-    #[cfg(feature = "coop")] session: Option<Res<crate::play::coop::Session>>,
+    party: Option<Res<crate::play::PartyRules>>,
     mut commands: MessageWriter<StoryCommand>,
 ) {
     // Pers.repGood controls both the graveyard score and the epilogue.
-    state.good_ending = journey.is_some_and(|j| j.campaign.objectives.reputation >= 70);
+    state.good_ending = journey.is_some_and(|j| j.campaign.read().objectives.reputation >= 70);
     state.phase += time.delta_secs() * REFERENCE_HZ;
     while state.phase >= 1. {
         state.phase -= 1.;
@@ -854,8 +932,7 @@ pub(crate) fn play(
     }
     // A clinic transfer can start while the host is reading a guest's
     // pickup dialogue. Keep the scene visible until the host answers.
-    #[cfg(feature = "coop")]
-    if session.is_some()
+    if party.is_some()
         && state.departure.is_some()
         && state.caption.is_some()
         && !state.scripts_idle()
@@ -879,10 +956,6 @@ impl Plugin for StoryPlugin {
     fn build(&self, app: &mut App) {
         install_mouse(app);
         install_simulation(app);
-        #[cfg(feature = "client")]
-        if app.world().contains_resource::<AssetServer>() {
-            app.add_plugins(view::StoryView);
-        }
     }
 }
 
@@ -911,7 +984,7 @@ mod tests {
     fn script_world(programs: Programs) -> (World, Schedule) {
         let mut world = World::new();
         world.insert_resource(Content {
-            programs,
+            programs: programs.into(),
             texts: default(),
         });
         world.init_resource::<Time<Fixed>>();
@@ -1047,7 +1120,7 @@ mod tests {
         assert_eq!(state.hint.id, "hardDie2");
         assert_eq!(state.hint.remaining, 10_000);
         assert_eq!(state.pose(), Some((Clip::Die, 39)));
-        assert_eq!(state.defeat_opacity(), 0.);
+        assert_eq!(state.defeat_clock().unwrap().opacity(), 0.);
         assert_eq!(state.blackout(), 0.);
         assert!(state.input_blocked() && !state.can_save());
     }

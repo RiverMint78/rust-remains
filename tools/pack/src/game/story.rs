@@ -282,7 +282,7 @@ fn travel_owns_adjacent_story_markers_without_skipping_time() {
 pub(super) fn compile(
     reference: &Path,
     sounds: &Path,
-    pip: &rust_remains::pip_data::PipData,
+    pip: &rust_remains::pip_data::PipTable,
 ) -> Result<Programs> {
     let source = reference.join("story");
     let art = reference.join("art");

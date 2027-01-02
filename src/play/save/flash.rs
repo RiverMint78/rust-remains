@@ -353,11 +353,12 @@ pub(super) fn import(
         };
         let base = baseline()?;
         let (mut journey, mut room) = Journey::enter_with_triggers(baseline()?, None, &flags)?;
-        journey.loot_level = loot_level;
+        journey.land.loot_level = loot_level;
         let mut pending = Vec::new();
         let mut checkpoint = None;
         let mut priority = 0;
         for (&key, r) in journey
+            .land
             .region
             .rooms
             .iter_mut()
@@ -409,9 +410,7 @@ pub(super) fn import(
         let mut world = JourneySave::from_flash(&base, journey, room, pending)?;
         world.checkpoint = checkpoint;
         if active {
-            world.triggers = flags.clone()
-        } else {
-            world.clear_campaign_flags()
+            world.triggers.clone_from(&flags);
         }
         world.clone().restore(base, c, d)?;
         memory.visited.insert(id.clone(), world);
@@ -589,6 +588,7 @@ pub(super) fn encode(
             // Land.saveObjs traverses locs only. The lobby doors live there,
             // while challenge enemies and prizes belong to separate interiors.
             for r in journey
+                .land
                 .region
                 .rooms
                 .values()
@@ -608,6 +608,7 @@ pub(super) fn encode(
                             continue;
                         }
                         let active = journey
+                            .land
                             .checkpoint
                             .is_some_and(|(at, _)| at == journey.scene.at)
                             && r.name == room.name

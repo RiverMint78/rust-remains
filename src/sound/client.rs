@@ -1,17 +1,15 @@
-//! One speaker mix for the local windows. Each room records one step.
+//! Record once per simulation step. Only the observer owns playback channels.
 //! Project nearby sounds into the listener's room before anyone crosses.
 use super::*;
 use crate::{
-    pip_data::{PipData, WeaponLoop},
+    pip_data::PipData,
     play::{
         MotorCue, RoomTransition, RoomVisit, SpatialCue, coop, platforms::Travel, ranged::Aim,
         swing::Swing,
     },
 };
 use avian2d::prelude::Position;
-use bevy::ecs::world::WorldId;
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
 
 pub(crate) fn install_room(app: &mut App) {
     app.init_resource::<Recorder>().add_systems(
@@ -204,11 +202,11 @@ fn activity(
 }
 
 #[derive(Resource)]
-struct WeaponSounds(BTreeMap<String, WeaponLoop>);
+struct WeaponSounds(PipData);
 
 #[derive(Resource, Default)]
 pub(super) struct Listener {
-    source: Option<(WorldId, RoomVisit)>,
+    source: Option<coop::RoomId>,
     changed: bool,
     pending: Events,
     activity: Activity,
@@ -224,74 +222,121 @@ impl Listener {
     }
 }
 
-/// Called after handover, once per fixed step. A new room invalidates any
-/// earlier sounds not yet played, even if two crossings fit into one frame.
-pub(crate) fn collect(shell: &mut World, room: &mut World, listener: PlayerId) {
+/// A step carries one-shot sounds. Continuous channels only need the final
+/// sample at presentation time, even if several simulation steps elapsed.
+pub(crate) struct RoomSounds {
+    source: coop::RoomId,
+    events: Events,
+}
+
+pub(crate) struct AudioFrame {
+    sounds: RoomSounds,
+    activity: Activity,
+    weapons: PipData,
+    music: Option<Track>,
+    combat: bool,
+    memorial: bool,
+}
+
+pub(crate) fn collect(room: &mut World, listener: PlayerId) -> RoomSounds {
     let visit = *room.resource::<RoomVisit>();
-    let scene = (room.id(), visit);
+    let mut tape = room.resource_mut::<Recorder>();
+    let mut events = if tape.visit == visit && tape.listener.is_some_and(|(id, _)| id == listener) {
+        std::mem::take(&mut tape.events)
+    } else {
+        Events::default()
+    };
+    // Includes UI and entry sounds issued after FixedLast.
+    events
+        .cues
+        .extend(room.resource_mut::<Messages<Cue>>().drain());
+    events
+        .spatial
+        .extend(room.resource_mut::<Messages<SpatialCue>>().drain());
+    events
+        .motors
+        .extend(room.resource_mut::<Messages<MotorCue>>().drain());
+    RoomSounds {
+        source: coop::room_id(room),
+        events,
+    }
+}
+
+pub(crate) fn enqueue(shell: &mut World, mut sounds: RoomSounds) {
     let mut output = shell.resource_mut::<Listener>();
-    if output.source != Some(scene) {
-        output.source = Some(scene);
+    if output.source != Some(sounds.source) {
+        output.source = Some(sounds.source);
         output.changed = true;
         output.pending.clear();
     }
-    let mut tape = room.resource_mut::<Recorder>();
-    if tape.visit == visit && tape.listener.is_some_and(|(id, _)| id == listener) {
-        output.pending.append(&mut tape.events);
-    }
-    // Room entry, rewards and UI can also issue sounds after FixedLast's
-    // checkpoint. Move these once, including on a frame with no fixed step.
-    output
-        .pending
-        .cues
-        .extend(room.resource_mut::<Messages<Cue>>().drain());
-    output
-        .pending
-        .spatial
-        .extend(room.resource_mut::<Messages<SpatialCue>>().drain());
-    output
-        .pending
-        .motors
-        .extend(room.resource_mut::<Messages<MotorCue>>().drain());
+    output.pending.append(&mut sounds.events);
 }
 
-/// Run once after selecting the primary window's observer and before
-/// PostUpdate. The playback entities and all audio assets stay in the shell.
-pub(crate) fn listen(shell: &mut World, room: &mut World, listener: PlayerId) {
-    collect(shell, room, listener);
+pub(crate) fn sample(room: &mut World, listener: PlayerId) -> AudioFrame {
+    let sounds = collect(room, listener);
+    let activity = room.run_system_cached(activity).unwrap();
+    let tape = room.resource::<Recorder>();
+    let journey = room.resource::<Journey>();
+    let region = &room.resource::<crate::room::Room>().region;
+    let fixed = room
+        .resource::<crate::creature::CreatureData>()
+        .fixed_music
+        .contains(region);
+    let combat = journey.scene.score.track(fixed);
+    let memorial = room.resource::<crate::story::StoryState>().memorial;
+    let music = if memorial {
+        Some(Track {
+            id: "harddie".into(),
+            plays: Some(NonZeroU16::MIN),
+        })
+    } else if let Some(id) = combat {
+        Some(Track {
+            id: id.to_owned(),
+            plays: None,
+        })
+    } else if tape.visit == *room.resource::<RoomVisit>()
+        && let Some(track) = &tape.script
+    {
+        Some(Track {
+            id: track.id.clone(),
+            plays: track.plays,
+        })
+    } else {
+        journey
+            .land
+            .region
+            .music
+            .get(&journey.scene.at)
+            .map(|id| Track {
+                id: id.clone(),
+                plays: None,
+            })
+    };
+    AudioFrame {
+        sounds,
+        activity,
+        weapons: room.resource::<PipData>().clone(),
+        music,
+        combat: !memorial && combat.is_some(),
+        memorial,
+    }
+}
+
+pub(crate) fn listen(shell: &mut World, frame: AudioFrame) {
+    enqueue(shell, frame.sounds);
     if !shell.contains_resource::<WeaponSounds>() {
-        shell.insert_resource(WeaponSounds(
-            room.resource::<PipData>().weapon_loops.clone(),
-        ));
+        shell.insert_resource(WeaponSounds(frame.weapons));
     }
     let changed = shell.resource_scope(|shell, mut output: Mut<Listener>| {
-        output.activity = room.run_system_cached(activity).unwrap();
-        let tape = room.resource::<Recorder>();
-        let journey = room.resource::<Journey>();
-        let region = &room.resource::<crate::room::Room>().region;
-        let fixed = room
-            .resource::<crate::creature::CreatureData>()
-            .fixed_music
-            .contains(region);
-        let combat = journey.scene.score.track(fixed);
-        output.memorial = room.resource::<crate::story::StoryState>().memorial;
-        output.combat = !output.memorial && combat.is_some();
-        let (id, plays) = if output.memorial {
-            ("harddie", Some(NonZeroU16::MIN))
-        } else if let Some(id) = combat {
-            (id, None)
-        } else if tape.visit == *room.resource::<RoomVisit>()
-            && let Some(track) = &tape.script
-        {
-            (track.id.as_str(), track.plays)
+        output.activity = frame.activity;
+        output.memorial = frame.memorial;
+        output.combat = frame.combat;
+        output.plays = frame.music.as_ref().and_then(|track| track.plays);
+        if let Some(music) = frame.music {
+            output.music = music.id;
         } else {
-            (shell.resource::<Music>().for_room(journey), None)
-        };
-        if output.music != id {
-            output.music.clear();
-            output.music.push_str(id);
+            output.music.clone_from(&shell.resource::<Music>().0);
         }
-        output.plays = plays;
         let events = &mut output.pending;
         shell.write_message_batch(events.motions.drain(..));
         shell.write_message_batch(events.cues.drain(..));
@@ -332,7 +377,7 @@ fn streams(
         stage,
         incoming,
         output.activity.players.iter().copied(),
-        &sounds.0,
+        &sounds.0.weapon_loops,
         sounds.is_changed(),
         false,
     );
@@ -343,6 +388,7 @@ mod tests {
     use super::*;
     use crate::{
         catalog::{Catalog, Role},
+        pip_data::WeaponLoop,
         room::Room,
     };
 
@@ -393,7 +439,8 @@ mod tests {
         *main.query::<&mut PlayerId>().single_mut(main).unwrap() = PlayerId::HOST;
         other.resource_mut::<Journey>().scene.at = next;
         let mut map = main.resource_mut::<Journey>();
-        map.region
+        map.land
+            .region
             .rooms
             .insert(next, other.resource::<Room>().clone());
         map.set_occupied(next, true);
@@ -446,10 +493,10 @@ mod tests {
                 room.write_message(MotionEvent::Water { x: 3., vy: 1. });
                 room.write_message(SpatialCue(Cue("impact".into(), 0.35), vec2(-4., 2.)));
                 room.run_schedule(FixedLast);
-                collect(shell, room, SEAT);
+                enqueue(shell, collect(room, SEAT));
             }
             room.write_message(Cue("ui".into(), 1.));
-            listen(shell, room, SEAT);
+            listen(shell, sample(room, SEAT));
             let mut spatial = shell.resource_mut::<Messages<SpatialCue>>();
             let sounds: Vec<_> = spatial
                 .drain()
@@ -485,12 +532,12 @@ mod tests {
             let room = if reuse { &mut *next } else { &mut *first };
             room.write_message(Cue("old_gun".into(), 1.));
             room.run_schedule(FixedLast);
-            collect(shell, room, SEAT);
+            enqueue(shell, collect(room, SEAT));
             if reuse {
                 next.resource_mut::<RoomVisit>().0 += 1;
             }
             next.write_message(Cue("door".into(), 1.));
-            listen(shell, next, SEAT);
+            listen(shell, sample(next, SEAT));
             let cues: Vec<_> = shell
                 .resource_mut::<Messages<Cue>>()
                 .drain()
@@ -534,19 +581,19 @@ mod tests {
             position: Vec2::ZERO,
             start_charge: Some(0.),
         });
-        listen(shell, first, SEAT);
+        listen(shell, sample(first, SEAT));
         shell.run_schedule(Update);
         let mut channels = shell.query_filtered::<Entity, With<pan::Stream>>();
         let motor = channels.single(shell).unwrap();
         let old_shot = shell.spawn(Effect).id();
         let second = second.world_mut();
         prepare(second, true);
-        listen(shell, second, SEAT);
+        listen(shell, sample(second, SEAT));
         shell.run_schedule(Update);
         assert_eq!(channels.single(shell).unwrap(), motor);
         assert!(shell.get_entity(old_shot).is_err());
         prepare(second, false);
-        listen(shell, second, SEAT);
+        listen(shell, sample(second, SEAT));
         shell.run_schedule(Update);
         assert_eq!(channels.iter(shell).count(), 0);
     }

@@ -30,7 +30,7 @@ impl Pursuers {
                         .filter(|(brain, hp)| hp.alive() && brain.pursuer())
                         .count()
                 } else {
-                    journey.rooms.get(&trail.to).map_or(0, |room| {
+                    journey.land.rooms.get(&trail.to).map_or(0, |room| {
                         room.creatures
                             .values()
                             .filter(|u| u.health.alive() && u.brain.pursuer())
@@ -74,7 +74,7 @@ impl Step<'_, '_, '_> {
         let motion = &mut residents.motion;
         // The solver consumes this revision. Recheck support in the same
         // pass even for residents that had already come to rest.
-        let terrain_changed = motion.terrain_changed(&journey.region.rooms[&key]);
+        let terrain_changed = motion.terrain_changed(&journey.land.region.rooms[&key]);
         rigid::advance(
             journey,
             key,
@@ -88,7 +88,7 @@ impl Step<'_, '_, '_> {
         // The solver can move a severed gun after departure. Targeting and
         // re-entry both read the controller's cached position.
         for (&i, gun) in &mut residents.turrets {
-            let obj = &journey.region.rooms[&key].objects[i];
+            let obj = &journey.land.region.rooms[&key].objects[i];
             if obj.severed() {
                 gun.position.0 = obj.center.into();
             }
@@ -104,7 +104,7 @@ impl Step<'_, '_, '_> {
         if !residents.creatures.is_empty() || !motion.corpses.is_empty() {
             offscreen::sample_boards(
                 &mut self.mines.boards,
-                &journey.region.rooms[&key],
+                &journey.land.region.rooms[&key],
                 &motion.tracks,
                 None,
             );
@@ -124,7 +124,7 @@ impl Step<'_, '_, '_> {
             .map(|(slot, (prop, unit, body))| (prop.0, unit, Some((slot, &*body))));
         for (index, unit, body) in living.chain(corpses) {
             if terrain_changed {
-                let room = &journey.region.rooms[&key];
+                let room = &journey.land.region.rooms[&key];
                 let size = body.map_or_else(|| room.objects[index].size.into(), |(_, b)| b.size);
                 unit.brain
                     .refresh_support(room, unit.position.0, size, &mut unit.resistance);
@@ -134,7 +134,7 @@ impl Step<'_, '_, '_> {
             {
                 continue;
             }
-            let room = &journey.region.rooms[&key];
+            let room = &journey.land.region.rooms[&key];
             let obj = &room.objects[index];
             let (step, size) = if let Some((_, remains)) = body {
                 (
@@ -191,7 +191,7 @@ impl Step<'_, '_, '_> {
                 }
                 impacts.push((index, wall));
             }
-            let room = journey.region.rooms.get_mut(&key).unwrap();
+            let room = journey.land.region.rooms.get_mut(&key).unwrap();
             if let Some(contact) = step.door
                 && let Some(door) = contact.apply_at_rest(room, |name, gain| {
                     if let Some(listener) = earshot {
@@ -224,10 +224,11 @@ impl Step<'_, '_, '_> {
         unit: SleepingCreature,
         remains: Option<Remains>,
     ) {
-        let room = journey.region.rooms.get_mut(&key).unwrap();
+        let room = journey.land.region.rooms.get_mut(&key).unwrap();
         match exit {
             Boundary::Passage(to, center) => {
                 journey
+                    .land
                     .traffic
                     .send(room, (key, index), to, center, unit, remains);
             }
@@ -240,7 +241,7 @@ impl Step<'_, '_, '_> {
     }
 
     fn confine_loot(&mut self, journey: &mut Journey, key: RoomKey, motion: &mut RoomMotion) {
-        let room = journey.region.rooms.get_mut(&key).unwrap();
+        let room = journey.land.region.rooms.get_mut(&key).unwrap();
         let mut fallen = Vec::new();
         for (&index, state) in &mut motion.boxes {
             let obj = &room.objects[index];
@@ -261,43 +262,37 @@ impl Step<'_, '_, '_> {
         let fx = &mut self.effects;
         if !fallen.is_empty() {
             let scale = (
-                journey.difficulty_at(&journey.region.rooms[&key], key, &fx.data),
-                journey.loot_limit(),
+                journey.difficulty_at(&journey.land.region.rooms[&key], key, &fx.data),
+                journey.land.loot_limit(),
             );
-            let room = journey.region.rooms.get_mut(&key).unwrap();
-            for (index, _owner) in fallen {
+            let room = journey.land.region.rooms.get_mut(&key).unwrap();
+            for (index, owner) in fallen {
                 motion.remove_body(index);
                 motion.sensors.remove(&index);
-                let (mut collector, recipient) = loot::recover_at(
-                    &mut fx.players,
-                    #[cfg(feature = "coop")]
-                    loot::Pit::Away(fx.rooms.as_deref_mut()),
-                    #[cfg(feature = "coop")]
-                    |id| _owner == Some(id),
+                let (mut collector, recipient) = fx.players.recover_at(
+                    None,
+                    |id| owner == Some(id),
                     (&mut fx.rolls, &fx.data, &fx.catalog),
                 );
                 fx.receipts.lose_object(
                     room,
                     index,
                     scale,
-                    &mut journey.campaign.book_drops,
+                    &mut journey.campaign.write().book_drops,
                     &mut collector,
                     recipient,
                 );
             }
         }
-        if let Some(items) = journey.drops.get_mut(&key) {
-            let room = &journey.region.rooms[&key];
+        if let Some(items) = journey.land.drops.get_mut(&key) {
+            let room = &journey.land.region.rooms[&key];
             items.retain_mut(|drop| {
                 drop.advance_pickup_wait(self.dt);
                 if !drop.limit_to_room(room, true) {
                     return true;
                 }
-                let (mut collector, recipient) = loot::recover_at(
-                    &mut fx.players,
-                    #[cfg(feature = "coop")]
-                    loot::Pit::Away(fx.rooms.as_deref_mut()),
-                    #[cfg(feature = "coop")]
+                let (mut collector, recipient) = fx.players.recover_at(
+                    None,
                     |id| drop.requested(id),
                     (&mut fx.rolls, &fx.data, &fx.catalog),
                 );
@@ -317,17 +312,12 @@ impl Step<'_, '_, '_> {
     ) {
         let fx = &mut self.effects;
         let owner = unit.brain.fall_owner(unit.health);
-        let (_at, player) = offscreen::participant(
-            &fx.players,
-            #[cfg(feature = "coop")]
-            fx.rooms.as_deref(),
-            owner,
-        );
+        let (at, player) = fx.players.participant(owner);
         let scale = (
-            journey.difficulty_at(&journey.region.rooms[&key], key, &fx.data),
-            journey.loot_limit(),
+            journey.difficulty_at(&journey.land.region.rooms[&key], key, &fx.data),
+            journey.land.loot_limit(),
         );
-        let room = journey.region.rooms.get_mut(&key).unwrap();
+        let room = journey.land.region.rooms.get_mut(&key).unwrap();
         let obj = &mut room.objects[index];
         obj.remember_health(0.);
         motion.pending.push(Trigger::award_defeat(
@@ -344,7 +334,7 @@ impl Step<'_, '_, '_> {
             index,
             unit.position.0,
             scale,
-            &mut journey.campaign.book_drops,
+            &mut journey.campaign.write().book_drops,
             &mut fx.rolls,
             &fx.data,
             loot::Opener {
@@ -357,13 +347,11 @@ impl Step<'_, '_, '_> {
         for item in &mut drops {
             item.feet = player.actor.feet;
         }
-        #[cfg(feature = "coop")]
-        if let Some(at) = _at {
-            let rooms = fx.rooms.as_mut().unwrap();
-            rooms.live.get_mut(&at).unwrap().spawn_batch(drops);
-            return;
+        if let Some(room) = fx.players.remote(at) {
+            room.spawn_batch(drops);
+        } else {
+            fx.commands.spawn_batch(drops);
         }
-        fx.commands.spawn_batch(drops);
     }
 }
 
@@ -376,10 +364,10 @@ fn offscreen_walker(at: RoomKey) -> (World, Journey, Object) {
     obj.size = [1., 1.];
     let mut journey = Journey::default();
     journey.scene.at = [1, 0, 0];
-    journey.schedule.enter(at, journey.scene.at);
+    journey.land.schedule.enter(at, journey.scene.at);
     let mut room = crate::creature::tests::arena();
     room.region = "random_plant".into();
-    journey.region.rooms.insert(at, room);
+    journey.land.region.rooms.insert(at, room);
     (world, journey, obj)
 }
 
@@ -389,7 +377,7 @@ fn offscreen_fall_hits_spikes_once_without_a_throw() {
     use crate::creature::{CreatureData, tests::alerted_walker};
     let a = [0, 0, 0];
     let (mut world, mut journey, mut obj) = offscreen_walker(a);
-    let room = journey.region.rooms.get_mut(&a).unwrap();
+    let room = journey.land.region.rooms.get_mut(&a).unwrap();
     obj.center = [3.5, 1.8];
     let (mut brain, resistance) =
         alerted_walker(&world.resource::<CreatureData>().entries[&obj.id].stats);
@@ -410,7 +398,7 @@ fn offscreen_fall_hits_spikes_once_without_a_throw() {
     spike.size = [1., 0.5];
     room.objects.push(obj.clone());
     room.objects.push(spike);
-    journey.rooms.entry(a).or_default().creatures.insert(
+    journey.land.rooms.entry(a).or_default().creatures.insert(
         0,
         SleepingCreature {
             position: Position(obj.center.into()),
@@ -422,10 +410,12 @@ fn offscreen_fall_hits_spikes_once_without_a_throw() {
     );
     let mut schedule = offscreen::arena_schedule(&mut world, journey);
     schedule.run(&mut world);
-    let hp = world.resource::<Journey>().rooms[&a].creatures[&0].health.0;
+    let hp = world.resource::<Journey>().land.rooms[&a].creatures[&0]
+        .health
+        .0;
     assert!(hp > 0. && hp < 100., "hp={hp}");
     schedule.run(&mut world);
-    let cache = &world.resource::<Journey>().rooms[&a];
+    let cache = &world.resource::<Journey>().land.rooms[&a];
     assert_eq!(cache.creatures[&0].health.0, hp);
 }
 
@@ -435,7 +425,7 @@ fn offscreen_throw_resolves_damage_and_defeat_once() {
     use crate::creature::{CreatureData, tests::alerted_walker};
     let a = [0, 0, 0];
     let (mut world, mut journey, mut obj) = offscreen_walker(a);
-    let room = journey.region.rooms.get_mut(&a).unwrap();
+    let room = journey.land.region.rooms.get_mut(&a).unwrap();
     let (mut brain, resistance) =
         alerted_walker(&world.resource::<CreatureData>().entries[&obj.id].stats);
     // The first impact also touches the left rim. With no exit there,
@@ -447,7 +437,7 @@ fn offscreen_throw_resolves_damage_and_defeat_once() {
         obj.center = [x, 1.54];
         brain.telekinetic_blast(speed * crate::play::SPEED_UNIT, 0, Some(PlayerId::HOST));
         room.objects.push(obj.clone());
-        journey.rooms.entry(a).or_default().creatures.insert(
+        journey.land.rooms.entry(a).or_default().creatures.insert(
             index,
             SleepingCreature {
                 position: Position(obj.center.into()),
@@ -482,7 +472,7 @@ fn offscreen_throw_resolves_damage_and_defeat_once() {
         corpse.id = id.into();
         corpse.center = pos.0.into();
         corpse.remember_corpse();
-        journey.rooms.get_mut(&a).unwrap().motion.keep_body(
+        journey.land.rooms.get_mut(&a).unwrap().motion.keep_body(
             Prop(2 + i),
             pos,
             dead,
@@ -494,17 +484,25 @@ fn offscreen_throw_resolves_damage_and_defeat_once() {
     // The last emergence tick still suppresses movement, just as in the live room.
     let mut fade = Emergence::default();
     fade.finished(1. - 0.5 / crate::SIMULATION_HZ as f32);
-    journey.rooms.get_mut(&a).unwrap().arrivals.insert(0, fade);
+    journey
+        .land
+        .rooms
+        .get_mut(&a)
+        .unwrap()
+        .arrivals
+        .insert(0, fade);
     let mut schedule = offscreen::arena_schedule(&mut world, journey);
     schedule.run(&mut world);
-    let residents = &world.resource::<Journey>().rooms[&a];
+    let residents = &world.resource::<Journey>().land.rooms[&a];
     assert!(residents.arrivals.is_empty());
     assert_eq!(residents.creatures[&0].health.0, 100.);
     schedule.run(&mut world);
-    let hp = world.resource::<Journey>().rooms[&a].creatures[&0].health.0;
+    let hp = world.resource::<Journey>().land.rooms[&a].creatures[&0]
+        .health
+        .0;
     assert!(hp > 0. && hp < 100., "hp={hp}");
     schedule.run(&mut world);
-    let cache = &world.resource::<Journey>().rooms[&a];
+    let cache = &world.resource::<Journey>().land.rooms[&a];
     assert_eq!(cache.creatures[&0].health.0, hp);
     assert!(!cache.creatures.contains_key(&1));
     let intact = |id| cache.motion.corpses.iter().any(|(prop, _, _)| prop.0 == id);
@@ -535,17 +533,18 @@ fn a_corpse_falls_through_two_rooms_then_returns_without_another_defeat() {
     journey.scene.at = here;
     let mut open = arena();
     open.tiles[..8].fill(default());
-    journey.region.rooms.insert(mid, open.clone());
+    journey.land.region.rooms.insert(mid, open.clone());
     obj.remember_corpse();
-    journey
-        .rooms
-        .entry(top)
-        .or_default()
-        .motion
-        .keep_body(Prop(0), pos, brain, resistance, body);
+    journey.land.rooms.entry(top).or_default().motion.keep_body(
+        Prop(0),
+        pos,
+        brain,
+        resistance,
+        body,
+    );
     open.objects.push(obj);
-    journey.region.rooms.insert(top, open);
-    journey.schedule.touch(top);
+    journey.land.region.rooms.insert(top, open);
+    journey.land.schedule.touch(top);
     world.insert_resource(journey);
     world.insert_resource(arena());
     world.init_resource::<Messages<ItemTaken>>();
@@ -563,9 +562,9 @@ fn a_corpse_falls_through_two_rooms_then_returns_without_another_defeat() {
     );
     schedule.run(&mut world);
     let journey = world.resource::<Journey>();
-    assert!(journey.rooms[&top].motion.corpses.is_empty());
+    assert!(journey.land.rooms[&top].motion.corpses.is_empty());
     let first_entry = 5. - body.size.y * 0.5 - 1. / TILE;
-    let (_, unit, _) = &journey.rooms[&mid].motion.corpses[0];
+    let (_, unit, _) = &journey.land.rooms[&mid].motion.corpses[0];
     assert_eq!(unit.position.0.y, first_entry, "no second step on arrival");
     assert!(unit.brain.velocity().y < 0.);
     let mut bodies = world.query::<(Entity, &Prop, &Position, &Health, &Remains, &Brain)>();
@@ -582,7 +581,7 @@ fn a_corpse_falls_through_two_rooms_then_returns_without_another_defeat() {
     let journey = world.resource::<Journey>();
     assert_eq!(journey.original_room(prop.0), Some(top));
     assert_eq!(world.resource::<Room>().objects[prop.0].full_health(), full);
-    assert!(!journey.in_battle() && journey.rooms[&mid].motion.corpses.is_empty());
+    assert!(!journey.in_battle() && journey.land.rooms[&mid].motion.corpses.is_empty());
 
     // Throw it back up. Both dormant slots should be reused on the return trip.
     let Some(Boundary::Passage(to, center)) =
@@ -608,7 +607,7 @@ fn a_corpse_falls_through_two_rooms_then_returns_without_another_defeat() {
     world.flush();
     for _ in 0..crate::SIMULATION_HZ {
         schedule.run(&mut world);
-        if !world.resource::<Journey>().rooms[&top]
+        if !world.resource::<Journey>().land.rooms[&top]
             .motion
             .corpses
             .is_empty()
@@ -618,10 +617,10 @@ fn a_corpse_falls_through_two_rooms_then_returns_without_another_defeat() {
     }
     let journey = world.resource::<Journey>();
     assert!(bodies.iter(&world).next().is_none());
-    assert_eq!(journey.rooms[&top].motion.corpses.len(), 1);
-    assert_eq!(journey.region.rooms[&top].objects[0].code, "original");
-    assert_eq!(journey.region.rooms[&mid].objects.len(), 1);
-    assert!(journey.rooms[&mid].motion.corpses.is_empty());
+    assert_eq!(journey.land.rooms[&top].motion.corpses.len(), 1);
+    assert_eq!(journey.land.region.rooms[&top].objects[0].code, "original");
+    assert_eq!(journey.land.region.rooms[&mid].objects.len(), 1);
+    assert!(journey.land.rooms[&mid].motion.corpses.is_empty());
     assert_eq!(world.resource::<Room>().objects.len(), 1);
     assert!(world.resource::<Messages<Experience>>().is_empty());
     assert!(world.resource::<Messages<Trigger>>().is_empty());
@@ -639,8 +638,8 @@ fn pursuers(count: usize) -> (World, Journey) {
         &obj,
         Some(Pursuit::through(journey.scene.at, vec2(8., 1.5))),
     );
-    let room = journey.region.rooms.get_mut(&origin).unwrap();
-    let cache = journey.rooms.entry(origin).or_default();
+    let room = journey.land.region.rooms.get_mut(&origin).unwrap();
+    let cache = journey.land.rooms.entry(origin).or_default();
     for index in 0..count {
         cache.creatures.insert(
             index,
@@ -663,17 +662,18 @@ fn pursuit_stops_in_unobserved_room() {
     let (mut world, mut journey) = pursuers(1);
     let middle = journey.scene.at;
     journey
+        .land
         .region
         .rooms
         .insert(middle, crate::creature::tests::arena());
-    journey.rooms.entry(middle).or_default();
+    journey.land.rooms.entry(middle).or_default();
     journey.scene.at = [2, 0, 0];
-    journey.schedule.enter(middle, journey.scene.at);
+    journey.land.schedule.enter(middle, journey.scene.at);
     let mut schedule = offscreen::arena_schedule(&mut world, journey);
     for _ in 0..5 * crate::SIMULATION_HZ {
         schedule.run(&mut world);
     }
-    let rooms = &world.resource::<Journey>().rooms;
+    let rooms = &world.resource::<Journey>().land.rooms;
     let mut units = rooms[&middle].creatures.values();
     assert!(units.next().unwrap().brain.following().is_none());
 }
@@ -710,6 +710,7 @@ fn pursuit_releases_capacity_on_death() {
             journey.in_battle()
                 && !journey
                     .campaign
+                    .read()
                     .triggers
                     .contains(&Journey::discovery_key("", active_room))
         );
@@ -718,6 +719,7 @@ fn pursuit_releases_capacity_on_death() {
         assert!(
             !journey
                 .campaign
+                .read()
                 .triggers
                 .contains(&Journey::discovery_key("", [0, 0, 0]))
         );

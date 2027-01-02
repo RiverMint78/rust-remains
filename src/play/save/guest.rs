@@ -22,11 +22,10 @@ impl CoopStart<'_> {
         let (mut session, mut commands, mut storage) = state.get_mut(world).unwrap();
         match self {
             Self::New(setup) => {
-                session.new_game(&mut commands, &mut storage, setup, true)?;
+                session.new_game(&mut commands, &mut storage, setup)?;
             }
             Self::File(path) => {
                 let save = session.resources().read(path).map_err(|e| e.to_string())?;
-                save.campaign.allow_coop()?;
                 session.restore(&mut commands, &mut storage, save)?;
             }
         }
@@ -52,10 +51,8 @@ pub fn export_player(world: &mut World, id: PlayerId, path: &Path) -> Result<(),
         return Err("multiplayer export requires a separate file".into());
     }
     if id != PlayerId::HOST {
-        return coop::with_player(world, id, |room, entity| {
-            GuestSave::export(room, entity, path)
-        })
-        .ok_or("player is unavailable")?;
+        let (room, entity) = coop::locate(world, id).ok_or("player is unavailable")?;
+        return GuestSave::export(room, entity, path);
     }
     let mut state = SystemState::<(
         Session,
@@ -107,8 +104,8 @@ impl GuestSave {
     ) -> Result<(Self, Vitals, Inventory), String> {
         let resources = SaveData::from_world(world);
         let mut save = resources.read(path).map_err(|e| e.to_string())?;
-        save.campaign.allow_coop()?;
-        let (mut stats, bag) = resources.restore_player(
+        save.campaign.entry_slot(true)?;
+        let (stats, bag) = resources.restore_player(
             save.character,
             save.campaign,
             save.inventory,
@@ -116,7 +113,6 @@ impl GuestSave {
             std::mem::take(&mut save.memory.vault),
             false,
         )?;
-        save.growth.pets.restore(&mut stats);
         let mut guest = Self::origin(save.world, &stats, &bag, resources.catalog);
         guest.memory = save.memory;
         guest.defeats = save.growth.defeats;
@@ -133,7 +129,7 @@ impl GuestSave {
     ) -> Result<(Self, Vitals, Inventory), String> {
         let resources = SaveData::from_world(world);
         let campaign = setup.campaign()?;
-        campaign.allow_coop()?;
+        campaign.entry_slot(true)?;
         let Prepared {
             journey,
             room,
@@ -249,12 +245,7 @@ impl GuestSave {
             growth: Growth::snapshot(stats, &bag, resources.catalog, &self.defeats),
             memory: Memory {
                 vault: vault_stacks(&bag, resources.catalog),
-                pending_scripts: self.memory.pending_scripts.clone(),
-                objectives: self.memory.objectives.clone(),
-                notes: self.memory.notes.clone(),
-                visited: self.memory.visited.clone(),
-                vendors: self.memory.vendors.clone(),
-                routes: self.memory.routes.clone(),
+                ..self.memory.clone()
             },
         })
     }

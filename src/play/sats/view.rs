@@ -447,7 +447,7 @@ fn paint_meter(
 
 struct Canvas<'a> {
     id: Entity,
-    ui: &'a UiScale,
+    scale: f32,
     camera: &'a Camera,
     transform: &'a GlobalTransform,
 }
@@ -457,7 +457,7 @@ impl Canvas<'_> {
         self.camera
             .world_to_viewport(self.transform, point.extend(0.))
             .ok()
-            .map(|p| p / self.ui.0)
+            .map(|p| p / self.scale)
     }
     fn tile_size(&self) -> Option<f32> {
         Some(self.point(Vec2::X)?.x - self.point(Vec2::ZERO)?.x)
@@ -554,7 +554,6 @@ fn overlay(
     players: Query<&Sats>,
     labels: Labels,
     layout: Layout,
-    ui: Res<UiScale>,
     mut views: Query<(Entity, &Camera, &GlobalTransform, &PlayerView, &mut Overlay)>,
     bosses: Query<(&Visibility, &ChildOf), With<crate::hud::BossFrame>>,
     roots: Query<&ViewOf>,
@@ -565,7 +564,7 @@ fn overlay(
             id,
             camera,
             transform,
-            ui: &ui,
+            scale: crate::hud::camera_scale(camera),
         };
         let planning = players
             .get(actors.operator)
@@ -604,7 +603,7 @@ fn overlay(
         let projection = Some((
             origin,
             tile,
-            ui.0,
+            canvas.scale,
             camera.target_scaling_factor().unwrap_or(1.),
         ));
         let refresh = overlay.last != state;
@@ -672,7 +671,7 @@ fn overlay(
                 transform,
                 feet,
                 offset,
-                ui.0,
+                canvas.scale,
                 false,
             );
             if !refresh {
@@ -738,7 +737,7 @@ fn overlay(
                     .filter(|o| o.target == Some(target))
                     .count();
                 let size = unit.size * TILE + Vec2::splat(10. * count as f32);
-                layout.brackets(point, size * scale, canvas.ui.0.recip(), &mut draw);
+                layout.brackets(point, size * scale, canvas.scale.recip(), &mut draw);
             } else {
                 draw(layout.graphic("satsCel", point, Vec2::splat(scale)), None);
             }
@@ -787,7 +786,6 @@ struct TracePool {
 fn trace(
     players: Query<&Sats>,
     room: Res<Room>,
-    ui: Res<UiScale>,
     mut views: Query<(
         Entity,
         &Camera,
@@ -810,7 +808,7 @@ fn trace(
             id,
             camera,
             transform,
-            ui: &ui,
+            scale: crate::hud::camera_scale(camera),
         };
         let pool = &mut *pool;
         let screen = &sats.screen.preview;
@@ -848,7 +846,7 @@ fn trace(
             }
         }
 
-        let pixels = canvas.ui.0 * camera.target_scaling_factor().unwrap_or(1.);
+        let pixels = canvas.scale * camera.target_scaling_factor().unwrap_or(1.);
         let shape = center.zip(tile).map_or(Vec3::ZERO, |(p, tile)| {
             (p * pixels).extend(tile * pixels * screen.radius / 100.)
         });

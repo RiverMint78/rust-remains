@@ -14,11 +14,11 @@ impl Contact<'_> {
     // box_contact has already applied both masses and restitution.
     // Living creatures and remains receive this velocity change exactly once.
     fn transfer_momentum(&self, brain: &mut Brain) -> bool {
-        if let Self::Box { impulse, .. } = self {
+        if let Self::Box { velocity, .. } = self {
             if !brain.try_ram() {
                 return false;
             }
-            brain.direct_hit(0., *impulse);
+            brain.take_box_velocity(*velocity);
         }
         true
     }
@@ -76,14 +76,15 @@ impl Contact<'_> {
 
 #[test]
 fn a_thrown_box_transfers_momentum_once_even_when_hitting_remains() {
-    let impulse = vec2(3., -1.);
+    let velocity = vec2(3., -1.);
     let impact = Contact::Box {
         raw: 9.,
-        impulse,
+        velocity,
         player: Some(PlayerId(1)),
     };
     for remains in [false, true] {
         let mut brain = Brain::default();
+        brain.direct_hit(0., Vec2::Y);
         assert!(impact.transfer_momentum(&mut brain));
         let (damage, _, effects, _, extra) = impact.sample(Vec2::ZERO, remains);
         assert_eq!(damage, 9.);
@@ -93,16 +94,16 @@ fn a_thrown_box_transfers_momentum_once_even_when_hitting_remains() {
         }
         assert_eq!(extra, Vec2::ZERO);
         assert!(!impact.transfer_momentum(&mut brain));
-        assert_eq!(brain.velocity(), impulse);
+        assert_eq!(brain.velocity(), velocity);
     }
 }
 
-#[cfg(all(test, feature = "client"))]
+#[cfg(test)]
 fn test_hits(mut world: World, mut room: Room, run: impl FnOnce(Targets, Outcome)) {
     world.init_resource::<Messages<CameraImpulse>>();
     let mut state = bevy::ecs::system::SystemState::<Effects>::new(&mut world);
     let mut effects = state.get_mut(&mut world).unwrap();
-    let stats = effects.participants().next().unwrap().1.stats;
+    let stats = effects.players.participants().next().unwrap().1.stats;
     let out = Outcome {
         triggers: &mut default(),
         material_sounds: &mut default(),
@@ -110,10 +111,9 @@ fn test_hits(mut world: World, mut room: Room, run: impl FnOnce(Targets, Outcome
         ear_mult: stats.ear_mult(),
         hardcore: stats.difficulty == 4,
         effects: &mut effects,
-        defeated: &mut Vec::new(),
-        chain: &mut Vec::new(),
-        tails: &mut Vec::new(),
-        floor: &mut Vec::new(),
+        after: &mut default(),
+        defeated: Vec::new(),
+        floor: Vec::new(),
     };
     let targets = Targets {
         drops: &mut [],
@@ -135,7 +135,6 @@ fn test_hits(mut world: World, mut room: Room, run: impl FnOnce(Targets, Outcome
     run(targets, out);
 }
 
-#[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires the compiled turret profiles"]
 fn offscreen_shots_stop_at_the_barrel_or_pierce_through_to_the_sample() {
@@ -200,7 +199,86 @@ fn offscreen_shots_stop_at_the_barrel_or_pierce_through_to_the_sample() {
     });
 }
 
-#[cfg(all(test, feature = "client"))]
+#[test]
+#[ignore = "requires the compiled creature and affliction tables"]
+fn direct_and_lingering_cloud_damage_use_the_victims_room_on_both_paths() {
+    let owner = PlayerId(1);
+    for (region, immune) in [("random_plant", false), ("random_canter", true)] {
+        let (mut world, mut step, target, at) = strike::mortal_target();
+        let mut room = world.resource_mut::<Room>();
+        room.region = region.into();
+        let obj = &mut room.objects[0];
+        obj.enabled = true;
+        obj.center = at.into();
+        obj.hp = 100.;
+        obj.actor.as_mut().unwrap().spawn_hp = Some(obj.hp);
+        let parked = room.clone();
+        world
+            .resource_mut::<CreatureData>()
+            .entries
+            .get_mut(&parked.objects[0].id)
+            .unwrap()
+            .stats
+            .pink = 1.;
+        world.entity_mut(target).insert(Health(100.));
+
+        // The initial wound still provokes the victim in an immune room.
+        let mut effects = Periodic::PlayerCloud.effects();
+        effects.owner = owner;
+        effects.inflict(Some(crate::pip_data::Affliction::PinkCloud), 1., 5.);
+        let round = crate::creature::ResidentRound {
+            damage: 10.,
+            kind: 100,
+            effects,
+            direction: Vec2::X,
+            knock: 0.,
+            wound: None,
+        };
+        let mut data = world.resource_mut::<PipData>();
+        data.timed_effects.get_mut("pinkcloud").unwrap().seconds = 2.;
+        let data = data.clone();
+        let tick = |brain: &mut Brain| {
+            let mut wound = None;
+            brain
+                .ailments
+                .tick_damage(false, &data, |origin, raw, kind| {
+                    assert!(origin == Periodic::Affliction(Some(owner)));
+                    assert_eq!((raw, kind), (5., 19));
+                    wound = Some((origin, raw, kind));
+                });
+            assert_eq!(wound.is_some(), !immune);
+            // In a protected room, also check a pulse queued before entry.
+            wound.unwrap_or((Periodic::Affliction(Some(owner)), 5., 19))
+        };
+        round.deliver(&mut world.commands(), target, at);
+        world.flush();
+        step.run(&mut world);
+        let (origin, raw, kind) = tick(&mut world.get_mut::<Brain>(target).unwrap());
+        origin.damage(&mut world.commands(), target, at, raw, kind);
+        world.flush();
+        step.run(&mut world);
+        let state = |hp: Health, brain: &Brain| {
+            (
+                hp.0,
+                brain.hostility.player(owner),
+                brain.ailments.needs_tick(),
+            )
+        };
+        let active = state(
+            *world.get::<Health>(target).unwrap(),
+            world.get::<Brain>(target).unwrap(),
+        );
+        assert_eq!(active, (if immune { 90. } else { 85. }, true, !immune));
+        test_hits(world, parked, |mut targets, mut out| {
+            targets.resolve_hit(0, Contact::Resident(round), &mut out);
+            let (origin, raw, kind) = tick(&mut targets.units.get_mut(&0).unwrap().brain);
+            targets.resolve_hit(0, Contact::Status { raw, kind, origin }, &mut out);
+            let unit = &targets.units[&0];
+            assert_eq!(state(unit.health, &unit.brain), active);
+        });
+    }
+}
+
 #[test]
 #[ignore = "requires the compiled creature and affliction tables"]
 fn offscreen_body_keeps_separate_sources_for_fatal_and_followup_wounds() {
@@ -251,7 +329,6 @@ fn offscreen_body_keeps_separate_sources_for_fatal_and_followup_wounds() {
     });
 }
 
-#[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires the compiled creature tables"]
 fn a_remote_kill_defers_the_alarm_and_loot_until_revival_is_impossible() {
@@ -287,7 +364,6 @@ fn a_remote_kill_defers_the_alarm_and_loot_until_revival_is_impossible() {
     });
 }
 
-#[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires the compiled creature tables"]
 fn thrown_box_provokes_witnesses_on_a_kill_but_not_on_loss_rounded_to_zero() {
@@ -319,7 +395,7 @@ fn thrown_box_provokes_witnesses_on_a_kill_but_not_on_loss_rounded_to_zero() {
             targets.wake(1, &out);
             let thrown = Contact::Box {
                 raw,
-                impulse: Vec2::X,
+                velocity: Vec2::X,
                 player: Some(PlayerId::HOST),
             };
             targets.resolve_hit(0, thrown, &mut out);
@@ -338,7 +414,6 @@ fn thrown_box_provokes_witnesses_on_a_kill_but_not_on_loss_rounded_to_zero() {
     });
 }
 
-#[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires the compiled creature tables"]
 fn blocked_blast_remembers_the_player_without_searching_and_a_blocked_box_does_neither() {
@@ -371,7 +446,7 @@ fn blocked_blast_remembers_the_player_without_searching_and_a_blocked_box_does_n
             };
             let thrown = Contact::Box {
                 raw,
-                impulse: Vec2::X,
+                velocity: Vec2::X,
                 player: Some(PlayerId::HOST),
             };
             for (contact, hostile, search) in [(blast, true, hurt), (thrown, hurt, false)] {
@@ -416,8 +491,23 @@ fn blocked_blast_remembers_the_player_without_searching_and_a_blocked_box_does_n
 }
 
 impl Targets<'_> {
-    pub(super) fn apply(&mut self, blast: Blast, out: &mut Outcome) {
-        let hit = blast.hit;
+    pub(super) fn apply(&mut self, Blast { hit, entrance }: Blast, out: &mut Outcome) {
+        if let Some(listener) = self.earshot {
+            let (effect, reach) = hit.feedback(self.room, &mut |sample, volume| {
+                listener.play(out.sounds, hit.center, sample, volume)
+            });
+            if let Some(fx) = effect
+                && fx.shake > 0.
+            {
+                let impulse = vec2(fastrand::f32() * 8. - 4., 0.8) * fx.shake;
+                for route in &listener.routes {
+                    route.send(out.effects, CameraImpulse(impulse));
+                }
+            }
+            if !hit.repeat && hit.effects.credits_player() {
+                self.investigate(hit.center, reach, entrance, out);
+            }
+        }
         let wave = burst::Wave::detonate(hit, self.room, |room, attack| {
             self.motion.hit_wall(room, &attack)
         });
@@ -444,8 +534,7 @@ impl Targets<'_> {
                 obj.impact.is_some_and(|s| s.accepts(obj, hit.kind)) && obj.spawns_entity();
             let vulnerable = match obj.kind {
                 Kind::Container => obj.hp > 0.,
-                Kind::Training => false,
-                _ => damage_units && !self.shielded(obj),
+                _ => damage_units && !obj.shielded_offscreen(self.protected),
             };
             if !switch && !vulnerable {
                 continue;
@@ -474,7 +563,7 @@ impl Targets<'_> {
                         Contact::Burst {
                             hit,
                             exposure,
-                            entrance: blast.entrance,
+                            entrance,
                         },
                         out,
                     );
@@ -505,18 +594,10 @@ impl Targets<'_> {
                 continue;
             }
             let center = self.center(index);
-            if self.room.lost_support(
-                center - Vec2::Y * (obj.size[1] * 0.5 + 1. / TILE),
-                obj.size[0],
-            ) {
+            if obj.lost_base(self.room, center) {
                 self.defeat(index, center, None, None, HitEffects::default(), out);
             }
         }
-    }
-
-    fn shielded(&self, obj: &Object) -> bool {
-        obj.hp > 0. && obj.starts_dead()
-            || self.protected && (obj.kind == Kind::Creature || obj.is_turret())
     }
 
     pub(super) fn investigate(
@@ -563,18 +644,17 @@ impl Targets<'_> {
         }
     }
 
-    fn wake(&mut self, index: usize, out: &Outcome) {
-        if self.bosses.as_ref().is_some_and(|b| b.contains_key(&index)) {
-            return;
-        }
-        wake_resident(
+    fn wake(&mut self, index: usize, out: &Outcome) -> (&Object, Option<&mut Brain>) {
+        let unit = wake_resident(
             self.room,
             index,
             &out.effects.species,
             out.hardcore,
             self.units,
             self.guns,
+            self.bosses.as_deref_mut(),
         );
+        (&self.room.objects[index], unit.map(|u| &mut u.brain))
     }
 
     fn unit(&self, index: usize) -> Option<&SleepingCreature> {
@@ -583,16 +663,15 @@ impl Targets<'_> {
             .or_else(|| self.bosses.as_ref()?.get(&index))
     }
 
-    pub(super) fn corpse(&self, index: usize) -> Option<(&SleepingCreature, &Remains)> {
-        self.motion.corpses.iter().find_map(|(prop, unit, body)| {
-            (prop.0 == index && body.intact()).then_some((unit, body))
-        })
+    fn corpse(&self, index: usize) -> Option<(&SleepingCreature, &Remains)> {
+        let (_, unit, body) = &self.motion.corpses[self.motion.corpse_slot(index)?];
+        Some((unit, body))
     }
 
     pub(super) fn brain(&self, index: usize) -> Option<&Brain> {
-        self.corpse(index)
-            .map(|(unit, _)| &unit.brain)
-            .or_else(|| self.unit(index).map(|unit| &unit.brain))
+        self.unit(index)
+            .or_else(|| self.corpse(index).map(|(unit, _)| unit))
+            .map(|unit| &unit.brain)
     }
 
     fn center(&self, index: usize) -> Vec2 {
@@ -609,11 +688,9 @@ impl Targets<'_> {
         area: strike::HitArea,
     ) -> Option<(Vec2, Vec2)> {
         let obj = &self.room.objects[index];
-        if let Some((unit, remains)) = self.corpse(index) {
-            return unit.bounds(obj, species, area, Some(remains));
-        }
         if !obj.spawns_entity() {
-            return None;
+            let (unit, remains) = self.corpse(index)?;
+            return unit.bounds(obj, species, area, Some(remains));
         }
         match self.unit(index) {
             Some(unit) if unit.brain.intangible() => None,
@@ -632,35 +709,22 @@ impl Targets<'_> {
         use ranged::{ShotStep, ShotTarget};
         let mut arc = ranged::Segment::new(shot, frames);
         let entrance = shot.entrance();
-        let blast_from_shot = |hit| Blast::from_shot(hit, entrance);
+        let blast_from_shot = |hit| Blast { hit, entrance };
         loop {
             let kind = shot.kind;
             let step = shot.step(self.room, &mut arc, |previous, point, passed| {
-                if let Some((i, p)) = self.motion.projectiles.iter().enumerate().find(|(_, p)| {
-                    p.hp.as_ref().is_some_and(Health::alive)
-                        && p.item.bounds().contains(point)
-                        && !passed.contains(&Passed::Body(toss::Body::Charge(p.item.id)))
+                if let Some((i, charge)) = self.motion.live_charges().find(|(_, item)| {
+                    item.bounds().contains(point)
+                        && !passed.contains(&Passed::Body(toss::Body::Charge(item.id)))
                 }) {
-                    return Some(ShotTarget::Charge(i, p.item.id));
+                    return Some(ShotTarget::Charge(i, charge.id));
                 }
                 self.room.objects.iter().enumerate().find_map(|(i, obj)| {
-                    if passed.contains(&Passed::Prop(i, obj.generation()))
-                        || !obj.enabled
-                        || obj.broken
-                        || obj.absent_body()
+                    let switch = obj.impact.is_some_and(|s| s.accepts(obj, kind));
+                    if !obj.intercepts_round(i, passed, switch, Some(&Health(obj.hp)))
+                        || !switch && obj.shielded_offscreen(self.protected)
                     {
                         return None;
-                    }
-                    let switch = obj.impact.is_some_and(|s| s.accepts(obj, kind));
-                    if !switch {
-                        // Untargeted containers do not intercept direct rounds.
-                        if ((obj.hp <= 0. || !ranged::IncomingShot::targetable(obj))
-                            && self.corpse(i).is_none())
-                            || self.shielded(obj)
-                            || obj.kind == Kind::Training
-                        {
-                            return None;
-                        }
                     }
                     let (center, size) =
                         self.bounds(i, &out.effects.species, strike::HitArea::Silhouette)?;
@@ -670,15 +734,14 @@ impl Targets<'_> {
                         previous,
                         point,
                     )?;
-                    Some(ShotTarget::Object {
-                        index: i,
-                        generation: obj.generation(),
-                        at,
-                        switch,
+                    Some(if switch {
+                        ShotTarget::Switch(i)
+                    } else {
+                        ShotTarget::Object(i, at)
                     })
                 })
             });
-            match step {
+            let (target, distance) = match step {
                 ShotStep::Flying => return true,
                 ShotStep::Wall(cell, at) => {
                     let blow = shot.blow(strike::Impact::Wall(cell, at));
@@ -714,81 +777,61 @@ impl Targets<'_> {
                     blasts.extend(blast.map(blast_from_shot));
                     return false;
                 }
-                ShotStep::Candidate(target, distance) => {
-                    if let ShotTarget::Object {
-                        index, at, switch, ..
-                    } = target
-                    {
-                        if switch {
-                            if let Some(blast) = shot.detonate_here() {
-                                // Explosive rounds activate switches through splash only.
-                                blasts.push(blast_from_shot(blast));
-                            } else {
-                                self.motion
-                                    .pending
-                                    .push(Trigger::Use(index, shot.effects.owner));
-                            }
-                            return false;
-                        }
-                        if self.room.objects[index].hp > 0. {
-                            self.wake(index, out);
-                            let obj = &self.room.objects[index];
-                            let brain = self
-                                .units
-                                .get_mut(&index)
-                                .or_else(|| self.bosses.as_deref_mut()?.get_mut(&index))
-                                .map(|u| &mut u.brain);
-                            if brain.as_ref().is_some_and(|b| b.intangible()) {
-                                continue;
-                            }
-                            let response = strike::Reaction::assess(
-                                obj,
-                                brain,
-                                &out.effects.data,
-                                &out.effects.species,
-                                shot.kind,
-                                shot.direction(),
-                                shot.incoming(false),
-                            );
-                            let retracted = self
-                                .guns
-                                .get(&index)
-                                .is_some_and(|gun| gun.mount.retracted(obj));
-                            if shot.connect(at, distance, &response, retracted).is_none() {
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(blast) = shot.detonate_here() {
-                        blasts.push(blast_from_shot(blast));
-                        if shot.damage <= 0. {
-                            return false;
-                        }
-                    }
-                    let penetrated = match target {
-                        ShotTarget::Object { index, .. } => {
-                            self.resolve_hit(index, Contact::Shot(shot), out)
-                        }
-                        ShotTarget::Charge(i, _) => {
-                            let charge = &mut self.motion.projectiles[i];
-                            if !charge.hit_round(
-                                self.room,
-                                &out.effects.data,
-                                shot.kind,
-                                shot.damage,
-                            ) {
-                                return false;
-                            }
-                            let casing = charge
-                                .item
-                                .charge_hp(&out.effects.data, &out.effects.catalog);
-                            shot.pierce(0., shot.damage, casing)
-                        }
-                    };
-                    if !penetrated {
-                        return false;
-                    }
+                ShotStep::Candidate(target, distance) => (target, distance),
+            };
+            if let ShotTarget::Object(index, at) = target
+                && self.room.objects[index].hp > 0.
+            {
+                let (obj, brain) = self.wake(index, out);
+                if brain.as_ref().is_some_and(|b| b.intangible()) {
+                    continue;
                 }
+                let response = strike::Reaction::assess(
+                    obj,
+                    brain,
+                    &out.effects.data,
+                    &out.effects.species,
+                    shot.kind,
+                    shot.direction(),
+                    shot.incoming(false),
+                );
+                let retracted = self
+                    .guns
+                    .get(&index)
+                    .is_some_and(|gun| gun.mount.retracted(&self.room.objects[index]));
+                if shot.connect(at, distance, &response, retracted).is_none() {
+                    continue;
+                }
+            }
+            if let Some(blast) = shot.detonate_here() {
+                blasts.push(blast_from_shot(blast));
+                // Only the splash activates switches. Bodies can take a direct hit too.
+                if shot.damage <= 0. || matches!(target, ShotTarget::Switch(_)) {
+                    return false;
+                }
+            }
+            let penetrated = match target {
+                ShotTarget::Switch(index) => {
+                    self.motion
+                        .pending
+                        .push(Trigger::Use(index, shot.effects.owner));
+                    return false;
+                }
+                ShotTarget::Object(index, _) => self.resolve_hit(index, Contact::Shot(shot), out),
+                ShotTarget::Charge(i, _) => {
+                    let charge = &mut self.motion.projectiles[i];
+                    charge.hit_round(self.room, &out.effects.data, shot.kind, shot.damage)
+                        && shot.pierce(
+                            0.,
+                            shot.damage,
+                            charge
+                                .item
+                                .charge_hp(&out.effects.data, &out.effects.catalog),
+                        )
+                }
+            };
+            if !penetrated {
+                return false;
             }
         }
     }
@@ -803,19 +846,14 @@ impl Targets<'_> {
         out: &mut Outcome,
     ) -> bool {
         let obj = &self.room.objects[index];
-        if self.shielded(obj) {
+        if obj.shielded_offscreen(self.protected) {
             return false;
         }
         let (at, corpse) = if obj.hp <= 0. {
-            let Some((slot, (_, unit, _))) = self
-                .motion
-                .corpses
-                .iter_mut()
-                .enumerate()
-                .find(|(_, (prop, _, body))| prop.0 == index && body.intact())
-            else {
+            let Some(slot) = self.motion.corpse_slot(index) else {
                 return false;
             };
+            let unit = &mut self.motion.corpses[slot].1;
             let at = unit.position.0;
             // A physical shove has already exchanged momentum even if the
             // remains resist its damage or the room suppresses the attack.
@@ -835,25 +873,21 @@ impl Targets<'_> {
             let shooter = &self.room.objects[i];
             (i != index && shooter.enabled && shooter.hp > 0.).then(|| self.center(i))
         });
-        let (mut unit, remains, mut turret) = if let Some(slot) = corpse {
+        let data = &out.effects.data;
+        let Some(mut effects) = effects.for_unit(self.room, data, kind) else {
+            return false;
+        };
+        let (mut unit, remains) = if let Some(slot) = corpse {
             let (_, unit, body) = &mut self.motion.corpses[slot];
-            (Some(unit), Some(body), None)
+            (Some(unit), Some(body))
         } else {
             let unit = self
                 .units
                 .get_mut(&index)
                 .or_else(|| self.bosses.as_deref_mut()?.get_mut(&index));
-            let turret = self.guns.get_mut(&index).map(|t| &mut t.mount);
-            (unit, None, turret)
+            (unit, None)
         };
-        let data = &out.effects.data;
-        if self.room.unit_immunity(data, kind) {
-            return false;
-        }
         let hp = if remains.is_some() {
-            if !effects.hits_remains(kind) {
-                return false;
-            }
             0.
         } else {
             let hp = unit.as_ref().map_or(obj.hp, |u| u.health.0);
@@ -862,86 +896,81 @@ impl Targets<'_> {
             }
             hp
         };
-        let effects = effects.for_unit(self.room, data);
-        let attack = strike::Attack::new(obj, kind, effects, data, &out.effects.species);
+        let Some(attack) =
+            strike::Attack::against((obj, hp), kind, effects, data, &out.effects.species)
+        else {
+            return false;
+        };
+        let mut remaining = Health(hp);
         let mut brain = unit.as_mut().map(|u| &mut u.brain);
         let physical = remains.is_none()
             && matches!(
                 contact,
                 Contact::Box { .. } | Contact::Wall(_) | Contact::Hazard { .. }
             );
-        let hit = if let Contact::Resident(round) = &contact
-            && let Some(hit) = round.wound
-        {
-            Some(hit)
-        } else if physical {
-            let (Some(b), Some(species)) = (brain.as_deref_mut(), attack.species) else {
+        let (death, threat, pending, more) = if physical {
+            let (Some(brain), Some(species)) = (brain, attack.species) else {
                 return false;
             };
-            if !contact.transfer_momentum(b) {
+            if !contact.transfer_momentum(brain) {
                 return false;
             }
-            b.impact_defense(&species.stats, raw, kind)
-        } else {
-            let Some(amount) = attack.strength(hp, raw, brain.as_deref_mut()) else {
-                return false;
-            };
-            attack.roll(
-                hp,
-                (amount, direction),
-                brain.as_deref_mut(),
-                turret.as_deref_mut(),
-                out.effects
-                    .participants()
-                    .find(|(_, p)| *p.id == effects.owner)
-                    .map(|(_, p)| p.stats),
-            )
-        };
-        let more = contact.pierce(obj, hit);
-        let Some(hit) = hit else { return more };
-        let mut remaining = Health(hp);
-        let mut threat = if remains.is_some() || obj.mechanical_trap() {
-            default()
-        } else {
-            attack.threat(hit, (index, at), source, brain.as_deref())
-        };
-        let pending = remains.as_deref().is_some_and(Remains::reforming);
-        let death = if physical {
-            // Physical contact already exchanged momentum, unlike a weapon.
-            let b = brain.as_deref_mut().unwrap();
-            let death = hit.hurt(obj, &mut remaining, attack.species);
-            if let Contact::Wall(wall) = &contact {
-                wall.try_stun(b, remaining, obj.full_health());
-            }
-            if hit.react_to_impact(b, obj, hp, remaining) {
-                b.reward_owner = effects.owner;
+            let impact = brain.impact_defense(&species.stats, raw, kind).map(|hit| {
+                let (death, injured) = hit.apply_impact((obj, species), &mut remaining, brain);
+                if !injured {
+                    return (death, default());
+                }
+                brain.reward_owner = effects.owner;
+                let threat = attack.threat(hit, (index, at), source, Some(brain));
                 if remaining.alive()
                     && let Some(Offender::Player(owner)) = threat.offender()
                 {
-                    b.provoke_player(owner);
+                    brain.provoke_player(owner);
                 }
-            } else {
-                threat = default();
+                (death, threat)
+            });
+            // As in ImpactTarget::hit_wall, even an immune survivor can be stunned.
+            if let Contact::Wall(wall) = &contact {
+                wall.try_stun(brain, remaining, obj.full_health());
             }
-            death
-        } else if obj.is_turret() {
-            attack
-                .hit_turret(&mut remaining, hit, turret, threat.offender(), impulse)
-                .1
-        } else if obj.mechanical_trap() {
-            remaining.hurt(hit.amount);
-            None
+            let Some((death, threat)) = impact else {
+                return false;
+            };
+            (death, threat, None, false)
         } else {
-            attack
-                .hit_creature(
-                    &mut remaining,
-                    hit,
-                    remains,
+            let mut mount = self.guns.get_mut(&index).map(|t| &mut t.mount);
+            let hit = if let Contact::Resident(round) = &contact
+                && round.wound.is_some()
+            {
+                round.wound
+            } else {
+                let Some(amount) = attack.strength(raw, brain.as_deref_mut()) else {
+                    return false;
+                };
+                attack.roll(
+                    (amount, direction),
                     brain.as_deref_mut(),
-                    threat,
-                    (at, direction, impulse),
+                    mount.as_deref_mut(),
+                    out.effects
+                        .players
+                        .participants()
+                        .find(|(_, p)| *p.id == effects.owner)
+                        .map(|(_, p)| p.stats),
                 )
-                .0
+            };
+            let more = contact.pierce(obj, hit);
+            let Some(hit) = hit else { return more };
+            let threat = attack.threat(hit, (index, at), source, brain.as_deref());
+            let victim = strike::Victim {
+                health: &mut remaining,
+                brain,
+                mount,
+                remains,
+                training: None,
+            };
+            let pending = victim.pending_reward(effects.owner);
+            let (death, _) = attack.apply(victim, hit, threat, (at, direction, impulse));
+            (death, threat, pending, more)
         };
         if let Some(slot) = corpse {
             let Some(death) = death else { return more };
@@ -951,30 +980,28 @@ impl Targets<'_> {
                 }
             }
             let (_, mut unit, _) = self.motion.corpses.swap_remove(slot);
-            if pending {
+            if let Some(owner) = pending {
                 unit.brain
                     .record_health_loss(unit.health, obj, out.triggers);
-                // Keep the finishing weapon, but credit loot to whoever downed the ghoul.
-                let mut defeat = effects;
-                defeat.owner = unit.brain.reward_owner;
-                self.finish_defeat(index, at, defeat, out);
+                effects.owner = owner;
+                self.finish_defeat(index, at, effects, out);
             }
             self.room.objects[index].remember_health(0.);
             return more;
         }
-        if let Some(Periodic::SlimeContact(_)) = effects.periodic
+        if let Some(sample) = effects.contact_sound()
             && let Some(ear) = self.earshot
         {
-            ear.play(out.sounds, at, crate::creature::SLIME_SIZZLE, 1.);
+            ear.play(out.sounds, at, sample, 1.);
         }
-        if let Some(b) = brain {
+        if let Some(u) = unit {
+            u.health = remaining;
+            let b = &mut u.brain;
             // Consume local alarms here so the next visit cannot replay them.
             b.hit_alarm = false;
             if remaining.alive() {
                 // An entrance gives a search direction, never a sighting.
-                if threat.alert
-                    && hit.amount > 0.
-                    && matches!(threat.offender(), Some(Offender::Player(_)))
+                if threat.search_player
                     && let Some(source) = contact.entrance()
                     && let Some(neighbour) = self.earshot.and_then(|ear| ear.route(source.to))
                 {
@@ -982,9 +1009,6 @@ impl Targets<'_> {
                 }
                 b.record_health_loss(remaining, obj, out.triggers);
             }
-        }
-        if let Some(u) = unit {
-            u.health = remaining;
         } else if remaining.alive() {
             self.room.objects[index].remember_health(remaining.0);
         }
@@ -1039,17 +1063,17 @@ impl Targets<'_> {
         out: &mut Outcome,
     ) {
         let obj = &mut self.room.objects[index];
-        if obj.terrain.is_none() {
-            let signal = obj.device.as_ref().unwrap().kind.is_trigger() && obj.interactive;
-            let (burst, drop) =
-                devices::spent_device(obj, at, &out.effects.data, &mut out.effects.rolls.0);
-            out.chain.extend(burst.map(Blast::local));
-            out.floor.extend(drop);
-            if !signal {
-                return;
-            }
+        if obj.terrain.is_some() {
+            self.signal_device(index, at, entrance, out);
+            return;
         }
-        self.signal_device(index, at, entrance, out);
+        let spent = devices::spent_device(obj, at, &out.effects.data, &mut out.effects.rolls.rng());
+        match spent {
+            devices::SpentDevice::Signal => self.signal_device(index, at, entrance, out),
+            devices::SpentDevice::Blast(hit) => out.after.next.push(Blast::local(hit)),
+            devices::SpentDevice::Scrap(drop) => out.floor.push(drop),
+            devices::SpentDevice::Silent => {}
+        }
     }
 
     pub(super) fn signal_device(
@@ -1095,7 +1119,7 @@ impl Targets<'_> {
             match event {
                 Trigger::Detonate(i, owner) => {
                     if let Some(blast) = events::detonate(self.room, i, owner, &mut pending) {
-                        out.chain.push(Blast::local(blast));
+                        out.after.next.push(Blast::local(blast));
                     }
                 }
                 Trigger::Destroy(i, _) if self.room.objects[i].on_die.is_empty() => {}
@@ -1186,8 +1210,7 @@ impl Targets<'_> {
         if let Some(species) = out.effects.species.entries.get(&obj.id)
             && let Some((hit, pulses)) = burst::death_burst(&species.stats, obj, at)
         {
-            out.chain.push(Blast::local(hit));
-            out.tails.extend(hit.tail(pulses));
+            out.after.explode(hit, pulses, None);
         }
         self.motion.pending.push(Trigger::award_defeat(
             &mut out.effects.commands,

@@ -100,7 +100,7 @@ pub(super) fn advance(
             continue;
         }
         for (mut player, mut vitals, mut focus) in &mut players {
-            if vitals.health <= 0. || !symbol.covers(player.feet, player.height(&room)) {
+            if !vitals.active() || !symbol.covers(player.feet, player.height(&room)) {
                 continue;
             }
             let name = symbol.spell;

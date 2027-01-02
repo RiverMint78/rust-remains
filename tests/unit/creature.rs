@@ -14,7 +14,12 @@ impl<'a> Body<'a> {
 }
 
 pub(crate) fn alerted_walker(stats: &Stats) -> (Brain, Resistance) {
+    alerted_walker_for(stats, PlayerId::HOST)
+}
+
+pub(crate) fn alerted_walker_for(stats: &Stats, quarry: PlayerId) -> (Brain, Resistance) {
     let mut brain = Brain {
+        quarry,
         walk: stats.walk,
         facing: 1.,
         tracking: true,

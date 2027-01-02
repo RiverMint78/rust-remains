@@ -19,12 +19,16 @@ pub(crate) mod info;
 mod interaction;
 mod numbers;
 mod observation;
+#[cfg(feature = "coop")]
+pub(crate) mod party;
 mod pickup;
 mod quick;
 mod status;
 mod tele;
 mod vitals;
 pub use observation::Observation;
+#[cfg(feature = "coop")]
+pub(crate) use party::PartyMarkers;
 pub(crate) use pickup::{CaptiveSpeech, NpcSpeech, SpeakerLine, item_name};
 pub use tele::{ThrowArrow, ThrowTrail};
 pub(crate) use vitals::BossFrame;
@@ -45,11 +49,6 @@ impl Plugin for HudPlugin {
             .add_systems(
                 Update,
                 (
-                    // Multiplayer rooms use the scale of the real windows.
-                    #[cfg(feature = "coop")]
-                    scale.run_if(not(resource_exists::<crate::play::coop::Session>)),
-                    #[cfg(not(feature = "coop"))]
-                    scale,
                     gauges,
                     effects::update,
                     quick::draw,
@@ -139,18 +138,20 @@ pub(crate) fn fit_scale(size: Vec2, extent: Vec2) -> f32 {
 }
 
 pub(crate) fn scale_factor(size: Vec2) -> f32 {
-    fit_scale(size, vec2(1280., 720.))
+    if size.min_element() > 0. {
+        fit_scale(size, vec2(1280., 720.))
+    } else {
+        1.
+    }
 }
 
-pub(crate) fn scale(windows: Query<&Window>, mut ui: ResMut<UiScale>) {
-    // Bevy uses one UiScale for all windows. The smallest visible HUD sets the limit.
-    if let Some(ratio) = windows
-        .iter()
-        .map(|w| scale_factor(w.size()))
-        .filter(|s| *s > 0.)
-        .reduce(f32::min)
-        && ui.0 != ratio
-    {
+pub(crate) fn camera_scale(camera: &Camera) -> f32 {
+    camera.logical_target_size().map_or(1., scale_factor)
+}
+
+pub(crate) fn scale(window: Single<&Window>, mut ui: ResMut<UiScale>) {
+    let ratio = scale_factor(window.size());
+    if ui.0 != ratio {
         ui.0 = ratio;
     }
 }
@@ -581,10 +582,13 @@ type WorkBars<'w, 's> = Query<
 
 #[derive(bevy::ecs::query::QueryData)]
 struct Viewer {
+    entity: Entity,
     id: &'static PlayerId,
     bag: &'static Inventory,
     stats: &'static Vitals,
     actor: &'static Player,
+    motion: Option<&'static LocalMotion>,
+    pointer: &'static crate::play::Pointer,
     senses: &'static crate::creature::Senses,
     focus: &'static Focus,
     sats: &'static crate::play::sats::Sats,
@@ -623,7 +627,6 @@ struct HoverInfo<'w, 's> {
             &'static PlayerView,
         ),
     >,
-    ui: Res<'w, UiScale>,
     menu: Res<'w, crate::pip::Menu>,
     story: Res<'w, StoryState>,
     language: Res<'w, Language>,
@@ -632,6 +635,22 @@ struct HoverInfo<'w, 's> {
 }
 
 impl HoverInfo<'_, '_> {
+    // Teammates only supply a caption. Keep them out of interaction and S.A.T.S. selection.
+    fn teammate(&self, viewer: &ViewerItem<'_, '_>) -> Option<Entity> {
+        let point = viewer.pointer.0?;
+        self.players.iter().find_map(|other| {
+            if other.id == viewer.id || !other.stats.active() {
+                return None;
+            }
+            let feet =
+                LocalMotion::feet_at(other.actor, other.motion, self.fixed.overstep_fraction());
+            let size = other.actor.size(&self.room);
+            Rect::from_center_size(feet + Vec2::Y * (size.y * 0.5), size)
+                .contains(point)
+                .then_some(other.entity)
+        })
+    }
+
     // Only move the projected labels. Reach and throw strength use the solved pose.
     fn motion_offset(&self, entity: Entity) -> Vec2 {
         let t = self.fixed.overstep_fraction();
@@ -662,7 +681,7 @@ impl HoverInfo<'_, '_> {
             return None;
         }
         let player = self.players.get(actors.owner).ok()?;
-        (player.stats.health > 0. && !player.sats.planning()).then_some((player, camera, transform))
+        (player.stats.active() && !player.sats.planning()).then_some((player, camera, transform))
     }
 }
 
@@ -701,7 +720,7 @@ fn hover(
         };
         let focus = viewer.focus;
         let active = focus.carried.or(focus.working.map(|w| w.entity));
-        let entity = active.or(focus.selected);
+        let entity = active.or(focus.selected).or_else(|| info.teammate(&viewer));
         let Some(entity) = entity else {
             hide();
             continue;
@@ -811,6 +830,17 @@ fn hover(
                     |id| item_name(&info.language, info.catalog.get(id)),
                 );
             (drop.feet, title, None, "gui/take")
+        } else if let Ok(other) = info.players.get(entity) {
+            let stats = other.stats;
+            let feet =
+                LocalMotion::feet_at(other.actor, other.motion, info.fixed.overstep_fraction());
+            let level = stats.progress.level;
+            let label = if stats.name.is_empty() {
+                format!("P{}({level})", other.id.0 + 1)
+            } else {
+                format!("{}({level})", stats.name)
+            };
+            (feet, label, None, "")
         } else {
             hide();
             continue;
@@ -822,7 +852,8 @@ fn hover(
             continue;
         };
         visible.set_if_neq(Visibility::Inherited);
-        let pos = point / info.ui.0;
+        let scale = camera_scale(camera);
+        let pos = point / scale;
         let (mut name, mut name_color) = names.get_mut(target.name).unwrap();
         // GUI.setCelObj retains the warning color while carrying a target.
         // Timed work replaces its normal caption with a plain progress label.
@@ -865,7 +896,7 @@ fn hover(
                 transform,
                 (feet + offset + Vec2::Y * (5. / crate::room::TILE)).extend(0.),
             ) {
-                place(&mut marker_node, at / info.ui.0 + marker.0);
+                place(&mut marker_node, at / scale + marker.0);
                 show_marker = Visibility::Inherited;
             }
             if info.preferences.telekinesis_hints {
@@ -934,7 +965,7 @@ fn hover(
             }
             tint.set_if_neq(TextColor(color));
         }
-        progress(&mut bars, target, focus, info.ui.0);
+        progress(&mut bars, target, focus, scale);
     }
 }
 
@@ -1022,7 +1053,6 @@ pub(crate) fn project_sightline(
     windows: Query<&Window>,
     players: Query<(&Player, Option<&LocalMotion>)>,
     room: Res<Room>,
-    ui: Res<UiScale>,
     (clock, fixed): (Res<Time<Real>>, Res<Time<Fixed>>),
 ) {
     for (camera, transform, target, actors, mut sight) in &mut cameras {
@@ -1030,11 +1060,12 @@ pub(crate) fn project_sightline(
         let Ok((player, motion)) = players.get(actors.owner) else {
             continue;
         };
+        let scale = scale_factor(window.size());
         let project = |p: Vec2| {
             camera
                 .world_to_viewport(transform, p.extend(0.))
                 .ok()
-                .map(|v| v / ui.0)
+                .map(|v| v / scale)
         };
         let feet = LocalMotion::feet_at(player, motion, fixed.overstep_fraction());
         let size = player.size(&room);
@@ -1042,8 +1073,8 @@ pub(crate) fn project_sightline(
         sight.body = project(feet - half + Vec2::Y * size.y)
             .zip(project(feet + half))
             .map(|(a, b)| Rect::from_corners(a, b));
-        sight.cursor = window.cursor_position().map(|v| v / ui.0);
-        sight.screen = window.size() / ui.0;
+        sight.cursor = window.cursor_position().map(|v| v / scale);
+        sight.screen = window.size() / scale;
         // Two reference frames between normal and obscured, including paused V mode.
         sight.step = clock.delta_secs() * REFERENCE_HZ * 0.4;
     }

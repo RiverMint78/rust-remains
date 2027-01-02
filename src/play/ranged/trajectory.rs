@@ -39,6 +39,7 @@ pub(crate) enum WaterContact {
     Steam,
 }
 
+#[derive(Clone)]
 pub(crate) struct Trajectory {
     pub gunner: crate::pulse::Gunner,
     pub symbol: String,

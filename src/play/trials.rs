@@ -294,6 +294,7 @@ pub(super) fn check(
     trial.closed = true;
     let first = journey
         .campaign
+        .write()
         .triggers
         .insert(format!("prob_{}", trial.id));
     if let Some(focus) = focus {
@@ -378,7 +379,7 @@ pub(super) fn settle<'a>(
 impl Journey {
     pub(super) fn trial_scale(&self, room: &Room, data: &PipData) -> Option<(f32, f32)> {
         room.cleared_trial()
-            .then(|| (self.room_difficulty(room, data), self.loot_limit()))
+            .then(|| (self.room_difficulty(room, data), self.land.loot_limit()))
     }
 
     pub(super) fn claim_trial<'a>(
@@ -394,6 +395,7 @@ impl Journey {
         let Some(scale) = self.trial_scale(room, data) else {
             return;
         };
+        let campaign = &mut *self.campaign.write();
         let (xp, scripts) = settle(
             room,
             floor,
@@ -406,8 +408,8 @@ impl Journey {
                 feet,
             },
             (bag, now),
-            (&self.region, scale),
-            (&mut self.campaign.book_drops, &mut self.campaign.triggers),
+            (&self.land.region, scale),
+            (&mut campaign.book_drops, &mut campaign.triggers),
             |item| {
                 commands.write_message(item);
             },
@@ -463,7 +465,9 @@ impl Room {
                     .expect("validated delivery");
                 bag.quantity(id) == 0
                     && !data.quests.iter().flat_map(|q| &q.stages).any(|s| {
-                        s.pay.is_some() && s.collection_item() == Some(&slot.id) && s.done(journey)
+                        s.pay.is_some()
+                            && s.collection_item() == Some(&slot.id)
+                            && s.done(&journey.campaign.read())
                     })
             });
         }
@@ -583,7 +587,10 @@ fn first_clear_recovers_only_outstanding_trial_deliveries() {
             1
         );
         let mut replay = template.clone();
-        prepare(&mut replay, &world.resource::<Journey>().campaign.triggers);
+        prepare(
+            &mut replay,
+            &world.resource::<Journey>().campaign.read().triggers,
+        );
         assert!(replay.objects[side].pool.is_some());
         assert!(replay.objects[side].contents.iter().all(|i| i.id != id));
     }
@@ -620,6 +627,7 @@ fn trial_group_waits_for_last_resident_and_releases_rewards_once() {
         world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains(&flag)
     );
@@ -641,6 +649,7 @@ fn bloat_king_descendants_keep_the_trial_open_until_the_last_death() {
     let camp = crate::content::test_land("rbl");
     let (mut run, _) = Journey::enter(camp, None).unwrap();
     let key = run
+        .land
         .region
         .rooms
         .iter()
@@ -651,7 +660,7 @@ fn bloat_king_descendants_keep_the_trial_open_until_the_last_death() {
                 .then_some(*key)
         })
         .unwrap();
-    let mut arena = run.region.rooms.remove(&key).unwrap();
+    let mut arena = run.land.region.rooms.remove(&key).unwrap();
     let mut generation = arena.trial.as_ref().unwrap().goals.clone();
     assert_eq!(generation.len(), 1);
     let mut births = World::new();

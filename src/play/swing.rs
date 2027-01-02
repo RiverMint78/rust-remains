@@ -13,7 +13,7 @@ use crate::{
 };
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub(crate) struct Swing {
     pub id: Option<Id>,
     pub origin: Vec2,
@@ -35,21 +35,6 @@ pub(crate) struct Swing {
 }
 
 impl Swing {
-    #[cfg(all(feature = "client", feature = "coop"))]
-    pub(super) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
-        if let Some(cycle) = &mut self.cycle {
-            cycle.trace.designated = cycle.trace.designated.and_then(&target);
-            cycle.trace.crossed.retain_mut(|old| {
-                if let Some(new) = target(*old) {
-                    *old = new;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
-
     pub(super) fn translate(&mut self, delta: Vec2) {
         self.origin += delta;
         self.previous += delta;
@@ -127,7 +112,7 @@ impl Combo {
 
 /// WClub pauses the first active frame while a held action gathers power.
 /// The cap is proportional to the action's duration, including water and skill.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Charge(f32);
 
 impl Charge {
@@ -145,6 +130,7 @@ pub(super) struct Targets<'w, 's> {
     avoidance: Avoidance<'w, 's>,
 }
 
+#[derive(Clone)]
 struct Cycle {
     order: Option<sats::OrderId>,
     trace: Trace,
@@ -161,7 +147,7 @@ struct Cycle {
 }
 
 // Bullet.parr and tilehit belong to the whole swing, not a sample or a frame.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Trace {
     previous: (Vec2, Vec2),
     designated: Option<Entity>,
@@ -278,14 +264,8 @@ impl Trace {
                 }
                 // One sample can touch several bodies. Bullet.udar remembers
                 // each one for the rest of the stroke, even on the final sample.
-                for (entity, bounds) in toss::living(&targets.bodies)
-                    .map(|(e, bounds, _)| (e, bounds))
-                    .chain(
-                        targets
-                            .avoidance
-                            .teammates(owner)
-                            .map(|p| (p.entity, p.bounds)),
-                    )
+                for (entity, bounds) in
+                    strike::melee_bodies(&targets.bodies, targets.avoidance.teammates(owner))
                 {
                     if !bounds.contains(point) || self.crossed.contains(&entity) || !step.visible()
                     {
@@ -611,11 +591,7 @@ pub(crate) fn follow_melee(
 
 pub(super) fn advance(
     mut players: Query<(
-        Entity,
-        &PlayerId,
-        &Player,
-        &mut Inventory,
-        &Vitals,
+        (Entity, &PlayerId, &Player, &mut Inventory, &Vitals),
         &mut Swing,
         &ranged::Aim,
         &mut Controls,
@@ -630,20 +606,11 @@ pub(super) fn advance(
     (mut hits, mut preparations): (MessageWriter<Blow>, MessageWriter<MotorCue>),
 ) {
     let data = &*tick.data;
-    #[cfg(feature = "coop")]
-    targets.avoidance.sample_team(
-        &room,
-        None,
-        players
-            .iter()
-            .map(|(e, &id, actor, bag, stats, ..)| (e, id, actor, stats, bag)),
-    );
+    targets
+        .avoidance
+        .sample_team(&room, None, players.iter().map(|(p, ..)| p));
     for (
-        _,
-        &owner,
-        actor,
-        mut bag,
-        vitals,
+        (_, &owner, actor, mut bag, vitals),
         mut swing,
         aim,
         mut controls,
@@ -741,12 +708,12 @@ pub(super) fn advance(
             0.
         };
         let was_spinning = std::mem::take(&mut swing.spinning);
-        let dead = vitals.health <= 0.;
-        if bag.is_switching() || dead {
+        let inactive = !vitals.active();
+        if bag.is_switching() || inactive {
             swing.combo = default();
             swing.repeat_lock = false;
         }
-        if dead {
+        if inactive {
             swing.cycle = None;
             continue;
         }

@@ -60,7 +60,7 @@ fn horseshoe_set_doubles_once_and_remembers_detection() {
         .filter_map(|(i, o)| (o.kind == Kind::Bonus).then_some(i))
         .collect();
     assert_eq!(slots.len(), 5);
-    let roach = &journey.region.encounters["tarakan"];
+    let roach = &journey.land.region.encounters["tarakan"];
     assert_eq!(roach.defeat_xp(), 20);
     let mut second = roach.clone();
     second.summoned = true;
@@ -71,7 +71,7 @@ fn horseshoe_set_doubles_once_and_remembers_detection() {
     world.init_resource::<Messages<WallHit>>();
     let mut walls = bevy::ecs::system::SystemState::<MessageWriter<WallHit>>::new(&mut world);
     journey.signal(&original, &mut walls.get_mut(&mut world).unwrap());
-    journey.engage(crate::play::PlayerId::HOST, None);
+    journey.scene.engage(crate::play::PlayerId::HOST, None);
     assert!(journey.scene.alert.active() && journey.in_battle());
     assert!(!journey.discovered(&original.region));
     for seen in [false, true] {
@@ -94,10 +94,11 @@ fn horseshoe_set_doubles_once_and_remembers_detection() {
     // Detection in the maze and outside its door must be independent.
     let entrance = [1, 0, 0];
     let interior = journey
+        .land
         .region
         .trial_destination(entrance, "labirint")
         .unwrap();
-    let mut maze = journey.region.rooms[&interior].clone();
+    let mut maze = journey.land.region.rooms[&interior].clone();
     journey.scene.at = interior;
     assert!(!journey.discovered(&maze.region));
     journey.spotted(crate::play::PlayerId::HOST, None);

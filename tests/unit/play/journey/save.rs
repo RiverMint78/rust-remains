@@ -99,14 +99,19 @@ fn camp_keeps_doors_and_claims_but_rebuilds_trial_interiors() {
     room.objects[training].angle = 0.75;
     room.objects[training].center[0] += 2.;
     // Leave one challenge claimed and save while its arena is active.
-    journey.campaign.triggers.insert("prob_w_raiders".into());
+    journey
+        .campaign
+        .write()
+        .triggers
+        .insert("prob_w_raiders".into());
     let arena = journey
+        .land
         .region
         .trial_destination(lobby, "w_raiders")
         .unwrap();
     journey.arrive_at(arena, &mut room, &mut floor).unwrap();
     room.trial.as_mut().unwrap().closed = true;
-    journey.loot_level = 3;
+    journey.land.loot_level = 3;
     let snapshot = JourneySave::snapshot(&base, &journey, &room, None, [], []).unwrap();
     let (restored, active, ..) = disk_copy(&snapshot).restore(camp(), catalog, pip).unwrap();
     assert_eq!(restored.scene.at, base.start);
@@ -115,12 +120,12 @@ fn camp_keeps_doors_and_claims_but_rebuilds_trial_interiors() {
     assert_eq!(furniture.center, authored);
     assert_eq!(furniture.angle, 0.);
     assert!(furniture.raised_rank.is_none() && !furniture.interactive);
-    let dummy = &restored.region.rooms[&lobby].objects[training];
+    let dummy = &restored.land.region.rooms[&lobby].objects[training];
     assert_eq!((dummy.center, dummy.angle), (start, 0.));
-    assert_eq!(restored.region.scaled_level, Some(16));
-    assert_eq!(restored.loot_level, 3);
-    assert!(restored.campaign.triggers.contains("prob_w_raiders"));
-    let challenge = &restored.region.rooms[&arena];
+    assert_eq!(restored.land.region.scaled_level, Some(16));
+    assert_eq!(restored.land.loot_level, 3);
+    assert!(restored.campaign.read().triggers.contains("prob_w_raiders"));
+    let challenge = &restored.land.region.rooms[&arena];
     assert!(!challenge.trial.as_ref().unwrap().closed);
     assert!(challenge.objects.iter().any(|o| o.prize));
     assert!(
@@ -265,7 +270,7 @@ fn guarded_containers_keep_both_stages() {
     let base = tutorial_region();
     let (mut journey, home) = Journey::enter(tutorial_region(), None).unwrap();
     let mut expected = Vec::new();
-    for (&key, room) in &mut journey.region.rooms {
+    for (&key, room) in &mut journey.land.region.rooms {
         for (i, obj) in room.objects.iter_mut().enumerate() {
             let Some(t) = obj.trap.as_mut().filter(|t| t.fixed && t.active()) else {
                 continue;
@@ -283,7 +288,7 @@ fn guarded_containers_keep_both_stages() {
     let saved = disk_copy(&save);
     let (loaded, ..) = saved.restore(base, catalog, pip).unwrap();
     for (key, i, flags, failures, lock) in expected {
-        let obj = &loaded.region.rooms[&key].objects[i];
+        let obj = &loaded.land.region.rooms[&key].objects[i];
         assert_eq!(obj.trap.unwrap().flags(), flags);
         assert_eq!(obj.trap.unwrap().failures, failures);
         assert_eq!(obj.lock.snapshot(), lock);
@@ -297,6 +302,7 @@ fn only_loading_restores_the_pit_crate_and_closes_the_timed_door() {
     let mut base = tutorial_region();
     let (mut journey, home) = Journey::enter(tutorial_region(), None).unwrap();
     let (key, door, cargo) = journey
+        .land
         .region
         .rooms
         .iter()
@@ -314,7 +320,7 @@ fn only_loading_restores_the_pit_crate_and_closes_the_timed_door() {
         .unwrap();
     base.rooms.get_mut(&key).unwrap().objects[door].auto_close = 1.;
     let cargo_interactive = !base.rooms[&key].objects[cargo].interactive;
-    let room = journey.region.rooms.get_mut(&key).unwrap();
+    let room = journey.land.region.rooms.get_mut(&key).unwrap();
     room.objects[door].auto_close = 1.;
     room.set_door(door, true);
     let center = room.objects[door].center;
@@ -326,12 +332,12 @@ fn only_loading_restores_the_pit_crate_and_closes_the_timed_door() {
     let mut visit = tutorial_region();
     visit.rooms.get_mut(&key).unwrap().objects[door].auto_close = 1.;
     let (revisited, ..) = save.clone().resume_visit(visit, catalog, pip).unwrap();
-    assert!(!revisited.region.rooms[&key].objects[cargo].spawns_entity());
+    assert!(!revisited.land.region.rooms[&key].objects[cargo].spawns_entity());
     let saved = disk_copy(&save);
     assert!(saved.pits.is_empty());
     let authored = base.rooms[&key].objects[cargo].center;
     let (loaded, _, _, _) = saved.restore(base, catalog, pip).unwrap();
-    let room = &loaded.region.rooms[&key];
+    let room = &loaded.land.region.rooms[&key];
     assert_eq!(room.objects[cargo].center, authored);
     assert!(room.objects[cargo].spawns_entity());
     assert_eq!(room.objects[cargo].interactive, cargo_interactive);
@@ -345,7 +351,7 @@ fn fixed_map_rebuilds_terrain_and_both_spent_and_disarmed_charges() {
     let base = tutorial_region();
     let (mut journey, home) = Journey::enter(tutorial_region(), None).unwrap();
     let (site, source) = find_object(&base, |o| o.terrain.is_some());
-    let room = journey.region.rooms.get_mut(&site).unwrap();
+    let room = journey.land.region.rooms.get_mut(&site).unwrap();
     assert!(room.objects[source].hp > 0.);
     let salvaged = room
         .objects
@@ -372,11 +378,15 @@ fn fixed_map_rebuilds_terrain_and_both_spent_and_disarmed_charges() {
     let (at, index) = find_object(&base, |o| {
         o.kind == Kind::Creature && o.hp < base.encounters[&o.id].hp
     });
-    let resident = &mut journey.region.rooms.get_mut(&at).unwrap().objects[index];
+    let resident = &mut journey.land.region.rooms.get_mut(&at).unwrap().objects[index];
     let full = resident.hp;
     resident.hp *= 0.5;
     let mut sight = Vision::default();
-    sight.enter(&journey.region.rooms[&site], site, &Player::new(Vec2::ONE));
+    sight.enter(
+        &journey.land.region.rooms[&site],
+        site,
+        &Player::new(Vec2::ONE),
+    );
     sight.enter(
         &home,
         journey.scene.at,
@@ -387,7 +397,7 @@ fn fixed_map_rebuilds_terrain_and_both_spent_and_disarmed_charges() {
         .clone()
         .resume_visit(tutorial_region(), catalog, pip)
         .unwrap();
-    let same_session = &visiting.region.rooms[&site];
+    let same_session = &visiting.land.region.rooms[&site];
     assert!(!same_session.tiles[hole].solid && same_session.tiles[hole].broken);
     assert!(same_session.objects[source].broken && same_session.objects[salvaged].broken);
     assert!(sight.snapshot(site).is_some());
@@ -399,17 +409,17 @@ fn fixed_map_rebuilds_terrain_and_both_spent_and_disarmed_charges() {
         .clone()
         .resume_visit(tutorial_region(), catalog, pip)
         .unwrap();
-    assert!(returned.region.rooms[&site].tiles[hole].solid);
-    assert!(!returned.region.rooms[&site].objects[source].broken);
+    assert!(returned.land.region.rooms[&site].tiles[hole].solid);
+    assert!(!returned.land.region.rooms[&site].objects[source].broken);
     assert!(sight.snapshot(site).is_none());
     let (mut loaded, home, vision, _) = saved.restore(tutorial_region(), catalog, pip).unwrap();
     for i in [source, salvaged] {
-        let charge = &loaded.region.rooms[&site].objects[i];
+        let charge = &loaded.land.region.rooms[&site].objects[i];
         assert!(!charge.broken && charge.enabled && charge.interactive);
     }
-    assert!(loaded.region.rooms[&site].tiles[hole].solid);
+    assert!(loaded.land.region.rooms[&site].tiles[hole].solid);
     assert_eq!(loaded.scene.at, base.start);
-    let resident = &mut loaded.region.rooms.get_mut(&at).unwrap().objects[index];
+    let resident = &mut loaded.land.region.rooms.get_mut(&at).unwrap().objects[index];
 
     assert_eq!(resident.hp, full);
     JourneySave::snapshot_on_entry(&base, &loaded, &home, &vision).unwrap();
@@ -421,7 +431,7 @@ fn a_hint_target_is_a_partition_not_a_remotely_opened_door() {
     let (catalog, pip) = crate::content::inventory_tables();
     let (mut journey, home) = Journey::enter(tutorial_region(), None).unwrap();
     let key = [1, 0, 0];
-    let room = journey.region.rooms.get_mut(&key).unwrap();
+    let room = journey.land.region.rooms.get_mut(&key).unwrap();
     let index = room
         .objects
         .iter()
@@ -443,12 +453,12 @@ fn a_hint_target_is_a_partition_not_a_remotely_opened_door() {
         .clone()
         .resume_visit(tutorial_region(), catalog, pip)
         .unwrap();
-    let room = &visiting.region.rooms[&key];
+    let room = &visiting.land.region.rooms[&key];
     assert!(room.objects[index].broken && !room.tile(cell.x, cell.y).solid);
 
     let saved = disk_copy(&save);
     let (mut loaded, ..) = saved.restore(original, catalog, pip).unwrap();
-    let room = loaded.region.rooms.get_mut(&key).unwrap();
+    let room = loaded.land.region.rooms.get_mut(&key).unwrap();
     let board = &room.objects[index];
     assert!(!board.broken && !board.opened && board.hp > 0.);
     assert!(room.tile(cell.x, cell.y).solid);
@@ -461,7 +471,7 @@ fn breached_doors_reopen_but_partitions_are_rebuilt_on_load() {
     let (base, catalog, pip) = staged_land("raiders");
     let (mut journey, mut home) = Journey::enter(base(), None).unwrap();
     let mut doors = BTreeSet::new();
-    for room in journey.region.rooms.values_mut().chain([&mut home]) {
+    for room in journey.land.region.rooms.values_mut().chain([&mut home]) {
         for i in 0..room.objects.len() {
             let o = &mut room.objects[i];
             if o.kind == Kind::Door && o.hp > 0. && o.enabled && o.auto_close == 0. {
@@ -477,7 +487,7 @@ fn breached_doors_reopen_but_partitions_are_rebuilt_on_load() {
     let original = base();
     let save = entry_save(&original, &journey, &home);
     let (loaded, home, ..) = save.restore(original, catalog, pip).unwrap();
-    for room in loaded.region.rooms.values().chain([&home]) {
+    for room in loaded.land.region.rooms.values().chain([&home]) {
         for (i, o) in room.objects.iter().enumerate() {
             if !doors.remove(&o.code) {
                 continue;
@@ -507,11 +517,11 @@ fn room_edges_and_fallen_boxes_keep_a_valid_checkpoint() {
     let (catalog, pip) = crate::content::test_game().test_inventory();
     let base = tutorial_region();
     let (mut journey, home) = Journey::enter(tutorial_region(), None).unwrap();
-    journey.region.rooms.insert(journey.scene.at, home);
+    journey.land.region.rooms.insert(journey.scene.at, home);
     let at = [2, 1, 0];
     journey.scene.at = at;
-    assert!(journey.region.shafts.contains(&journey.scene.at));
-    let mut room = journey.region.rooms.remove(&at).unwrap();
+    assert!(journey.land.region.shafts.contains(&journey.scene.at));
+    let mut room = journey.land.region.rooms.remove(&at).unwrap();
     let index = room.objects.iter().position(|o| o.body).unwrap();
     let object = &mut room.objects[index];
     let below = [2, 2, 0];
@@ -585,13 +595,13 @@ fn room_edges_and_fallen_boxes_keep_a_valid_checkpoint() {
             world.resource::<PipData>(),
         )
         .unwrap();
-    let restored = &loaded.region.rooms[&at].objects[index];
+    let restored = &loaded.land.region.rooms[&at].objects[index];
     assert!(restored.spawns_entity());
     assert_eq!(restored.center, base.rooms[&at].objects[index].center);
     assert_eq!(restored.raised_rank, None);
-    assert!(loaded.traffic.origins.is_empty());
+    assert!(loaded.land.traffic.origins.is_empty());
     assert_eq!(
-        loaded.region.rooms[&below].objects.len(),
+        loaded.land.region.rooms[&below].objects.len(),
         base.rooms[&below].objects.len()
     );
     JourneySave::snapshot_on_entry(&base, &loaded, &current, &vision).unwrap();
@@ -609,7 +619,7 @@ fn trial_visit_keeps_latched_goals_and_power_but_expires_timed_switches() {
         let build = || book.build_with_trials(&run, &plan).unwrap();
         let (mut journey, current) = Journey::enter(build(), None).unwrap();
         let key = [1, 0, 3];
-        let room = journey.region.rooms.get_mut(&key).unwrap();
+        let room = journey.land.region.rooms.get_mut(&key).unwrap();
         let mut expected = Vec::new();
         for (i, o) in room.objects.iter_mut().enumerate() {
             if (o.kind == Kind::Button
@@ -630,7 +640,7 @@ fn trial_visit_keeps_latched_goals_and_power_but_expires_timed_switches() {
         let original = build();
         let snapshot = entry_save(&original, &journey, &current);
         let (loaded, ..) = snapshot.resume_visit(original, catalog, pip).unwrap();
-        let room = &loaded.region.rooms[&key];
+        let room = &loaded.land.region.rooms[&key];
         assert!(!room.trial.as_ref().unwrap().closed);
         for (index, pressed) in expected {
             assert_eq!(room.objects[index].opened, pressed, "{name} {index}");
@@ -653,7 +663,7 @@ fn a_destroyed_laser_can_still_send_its_door_command_after_a_map_visit() {
     let build = || book.build_with_trials(&run, &plan).unwrap();
     let (mut journey, current) = Journey::enter(build(), None).unwrap();
     let key = [0, 1, 3];
-    let room = journey.region.rooms.get_mut(&key).unwrap();
+    let room = journey.land.region.rooms.get_mut(&key).unwrap();
     let laser = room
         .objects
         .iter()
@@ -666,7 +676,7 @@ fn a_destroyed_laser_can_still_send_its_door_command_after_a_map_visit() {
         pip,
         &mut fastrand::Rng::with_seed(17),
     );
-    let pending = &mut journey.rooms.entry(key).or_default().motion.pending;
+    let pending = &mut journey.land.rooms.entry(key).or_default().motion.pending;
     crate::play::devices::activate_group(room, laser, |event| pending.push(event));
     assert!(matches!(pending[..], [Trigger::Use(i, _)] if i == laser));
 
@@ -719,6 +729,7 @@ fn expedition_keeps_wall_damage_and_openings_during_a_live_visit() {
 
     // A door can be opened with one of its cells already weakened.
     let (&at, i) = journey
+        .land
         .region
         .rooms
         .iter()
@@ -730,7 +741,7 @@ fn expedition_keeps_wall_damage_and_openings_during_a_live_visit() {
                 .map(|i| (at, i))
         })
         .unwrap();
-    let room = journey.region.rooms.get_mut(&at).unwrap();
+    let room = journey.land.region.rooms.get_mut(&at).unwrap();
     let door = room.tiles[i].door_index().unwrap();
     let hit = room.tiles[i].threshold.ceil().max(1.);
     assert!(!strike(room, i, hit));
@@ -742,7 +753,7 @@ fn expedition_keeps_wall_damage_and_openings_during_a_live_visit() {
         let tile = room.tiles[hole];
         assert!(tile.broken && !tile.solid && tile.opacity == 0. && tile.hp == 0.);
         assert!(room.tiles[crack].solid && room.tiles[crack].hp == hp);
-        assert_eq!(map.region.rooms[&at].tiles[i].hp, door_hp);
+        assert_eq!(map.land.region.rooms[&at].tiles[i].hp, door_hp);
     };
     let (map, room, ..) = saved
         .resume_visit(book.build(&run).unwrap(), catalog, pip)
@@ -773,7 +784,7 @@ fn unfinished_trial_restores_the_original_floor_and_water() {
     let at = [1, 0, 3];
     let count = |room: &Room| room.tiles.iter().filter(|t| t.water).count();
     let vision = Vision::default();
-    let room = journey.region.rooms.get_mut(&at).unwrap();
+    let room = journey.land.region.rooms.get_mut(&at).unwrap();
     let initial_water = count(room);
     assert!(initial_water > 0);
     let button = room
@@ -817,7 +828,7 @@ fn unfinished_trial_restores_the_original_floor_and_water() {
     let (mut loaded, home, sight, _) = saved
         .resume_visit(book.build_with_trials(&run, &plan).unwrap(), catalog, pip)
         .unwrap();
-    let room = loaded.region.rooms.get_mut(&at).unwrap();
+    let room = loaded.land.region.rooms.get_mut(&at).unwrap();
     assert!(!room.trial.as_ref().unwrap().closed);
     assert!(room.port_off && room.levit_off && room.pet_off);
     assert_eq!(room.power(), Some(GridPower::Off));
@@ -832,7 +843,7 @@ fn unfinished_trial_restores_the_original_floor_and_water() {
     room.trial.as_mut().unwrap().closed = true;
     let completed = JourneySave::snapshot_on_entry(&base, &loaded, &home, &sight).unwrap();
     let (again, ..) = completed.resume_visit(base, catalog, pip).unwrap();
-    let finished = &again.region.rooms[&at];
+    let finished = &again.land.region.rooms[&at];
     assert!(!finished.port_off && !finished.levit_off && !finished.pet_off);
     assert!(finished.objects[charge].broken);
     assert_eq!(count(finished), 0);
@@ -855,8 +866,10 @@ fn factory_return_keeps_checkpoint_and_defeated_residents() {
     shoe.opened = true;
     let collected = shoe.code.clone();
     journey.spotted(PlayerId::HOST, None);
-    let checkpoint = journey.checkpoint.unwrap();
-    let (at, index) = find_object(&journey.region, |o| o.kind == Kind::Creature && o.hp > 0.);
+    let checkpoint = journey.land.checkpoint.unwrap();
+    let (at, index) = find_object(&journey.land.region, |o| {
+        o.kind == Kind::Creature && o.hp > 0.
+    });
     let mut floor = journey.take_floor();
     journey.arrive_at(at, &mut room, &mut floor).unwrap();
     let mut world = World::new();
@@ -881,7 +894,7 @@ fn factory_return_keeps_checkpoint_and_defeated_residents() {
         )
         .unwrap();
         let (returned, start, ..) = save.resume_visit(base(), catalog, pip).unwrap();
-        assert_eq!(returned.checkpoint, Some(checkpoint));
+        assert_eq!(returned.land.checkpoint, Some(checkpoint));
         assert!(returned.discovered(&start.region));
         assert!(
             start
@@ -889,7 +902,7 @@ fn factory_return_keeps_checkpoint_and_defeated_residents() {
                 .iter()
                 .any(|o| o.code == collected && o.opened)
         );
-        let resident = &returned.region.rooms[&at].objects[index];
+        let resident = &returned.land.region.rooms[&at].objects[index];
         assert_eq!(resident.code, room.objects[index].code);
         assert_eq!(resident.hp, expected);
     }
@@ -903,9 +916,9 @@ fn wall_turrets_keep_detachment_power_and_death_across_native_saves() {
     let (base, catalog, pip) = staged_land("art");
     let (mut journey, home) = Journey::enter(base(), None).unwrap();
     let key = [7, 0, 0];
-    journey.region.rooms.insert(journey.scene.at, home);
+    journey.land.region.rooms.insert(journey.scene.at, home);
     journey.scene.at = key;
-    let mut room = journey.region.rooms.remove(&key).unwrap();
+    let mut room = journey.land.region.rooms.remove(&key).unwrap();
     let slots = |id: &str| -> [usize; 3] {
         room.objects
             .iter()
@@ -997,7 +1010,7 @@ fn wall_turrets_keep_detachment_power_and_death_across_native_saves() {
             disk.restore(base(), catalog, pip)
         }
         .unwrap();
-        let room = &loaded.region.rooms[&key];
+        let room = &loaded.land.region.rooms[&key];
         let gun = &room.objects[loose];
         assert!(gun.severed() && gun.turret_sleeping() && gun.reprogrammed());
         assert!(gun.path.is_none() && gun.has_body() && gun.turret_xp_claimed());
@@ -1102,7 +1115,7 @@ fn initially_open_doors_disarm_after_rolling_security() {
     door.lock.low = 0.;
     door.trap = Some(Trap::mine(3));
     let (journey, entry) = Journey::enter(region, None).unwrap();
-    let room = journey.region.rooms.get(&key).unwrap_or(&entry);
+    let room = journey.land.region.rooms.get(&key).unwrap_or(&entry);
     let door = &room.objects[index];
     assert!(door.opened && door.lock.initial > 0);
     assert_eq!(door.lock.level, 0);
@@ -1212,7 +1225,7 @@ fn summoned_elites_keep_their_name_and_unique_weapon_outline() {
 fn raiders_devices_and_rolled_equipment_survive_reload() {
     let (base, catalog, pip) = staged_land("raiders");
     let (mut journey, mut home) = Journey::enter(base(), None).unwrap();
-    for room in journey.region.rooms.values_mut().chain([&mut home]) {
+    for room in journey.land.region.rooms.values_mut().chain([&mut home]) {
         for obj in &mut room.objects {
             if let Some(device) = &obj.device {
                 obj.revealed = true;
@@ -1227,8 +1240,8 @@ fn raiders_devices_and_rolled_equipment_survive_reload() {
     // Leave an unlocked, reclosed door and a living reinforcement behind.
     // The gate's level also limits the equipment choices on reload.
     let at = [1, 1, 0];
-    let mut unit = journey.region.encounters["slaver2"].clone();
-    let room = journey.region.rooms.get_mut(&at).unwrap();
+    let mut unit = journey.land.region.encounters["slaver2"].clone();
+    let room = journey.land.region.rooms.get_mut(&at).unwrap();
     let door = room
         .objects
         .iter()
@@ -1251,13 +1264,14 @@ fn raiders_devices_and_rolled_equipment_survive_reload() {
     room.objects[origin.1].placement = BodyPlacement::Fallen;
     room.objects[origin.1].enabled = false;
     let visitor = journey
+        .land
         .traffic
         .install(&mut home, journey.scene.at, origin, unit);
     let original = base();
     let save = entry_save(&original, &journey, &home);
     let save = disk_copy(&save);
     let (loaded, returned, ..) = save.restore(original, catalog, pip).unwrap();
-    let restored_room = &loaded.region.rooms[&at];
+    let restored_room = &loaded.land.region.rooms[&at];
     assert!(!restored_room.objects[door].opened);
     assert_eq!(restored_room.objects[door].lock.level, 0);
     let reinforcement = &restored_room.objects[origin.1];
@@ -1271,12 +1285,13 @@ fn raiders_devices_and_rolled_equipment_survive_reload() {
             .all(|choice| choice.difficulty <= actor.difficulty)
     );
     let from = journey
+        .land
         .region
         .rooms
         .values()
         .map(|r| r.objects.as_slice())
         .chain([&home.objects[..visitor]]);
-    let to = loaded.region.rooms.values().chain([&returned]);
+    let to = loaded.land.region.rooms.values().chain([&returned]);
     for (a, b) in from.zip(to) {
         assert_eq!(a.len(), b.objects.len());
         for (original, restored) in a.iter().zip(&b.objects) {
@@ -1331,7 +1346,7 @@ fn checkpoint_keeps_reforming_ghouls_pending_in_their_original_slots() {
         ..Default::default()
     };
     let (mut journey, current) = Journey::enter(base(), None).unwrap();
-    journey.region.rooms.insert(here, current);
+    journey.land.region.rooms.insert(here, current);
     let mut world = World::new();
     for key in [here, away] {
         let mut brain = Brain::default();
@@ -1339,17 +1354,17 @@ fn checkpoint_keeps_reforming_ghouls_pending_in_their_original_slots() {
             .body_parts(Vec2::new(4., 1.), &data.entries["zombie9"], &mut brain, 0.)
             .unwrap();
         assert!(body.reforming());
-        let room = journey.region.rooms.get_mut(&key).unwrap();
+        let room = journey.land.region.rooms.get_mut(&key).unwrap();
         room.objects[2].remember_health(0.);
         if key == here {
             room.objects[1].remember_corpse();
-            journey.rooms.entry(here).or_default().motion.keep_body(
-                Prop(1),
-                position,
-                brain,
-                resistance,
-                body,
-            );
+            journey
+                .land
+                .rooms
+                .entry(here)
+                .or_default()
+                .motion
+                .keep_body(Prop(1), position, brain, resistance, body);
         } else {
             let unit = crate::play::journey::SleepingCreature {
                 position,
@@ -1359,6 +1374,7 @@ fn checkpoint_keeps_reforming_ghouls_pending_in_their_original_slots() {
                 exposure: None,
             };
             journey
+                .land
                 .traffic
                 .send(room, (away, 1), here, position.0, unit, Some(body));
         }
@@ -1366,8 +1382,8 @@ fn checkpoint_keeps_reforming_ghouls_pending_in_their_original_slots() {
     journey.deliver(None, &mut world.commands());
     let vision = Vision::default();
     let cached = JourneySave::snapshot_dormant(&base(), &journey, &vision).unwrap();
-    let current = journey.region.rooms.remove(&here).unwrap();
-    let mut cache = journey.rooms.remove(&here).unwrap();
+    let current = journey.land.region.rooms.remove(&here).unwrap();
+    let mut cache = journey.land.rooms.remove(&here).unwrap();
     cache.motion.restore_bodies(&mut world.commands(), &current);
     world.flush();
     assert_eq!(world.query::<ActiveProp>().iter(&world).count(), 2);
@@ -1383,7 +1399,7 @@ fn checkpoint_keeps_reforming_ghouls_pending_in_their_original_slots() {
     for save in [cached, live] {
         let saved = disk_copy(&save);
         let (loaded, home, ..) = saved.restore(base(), catalog, pip).unwrap();
-        for room in [&home, &loaded.region.rooms[&away]] {
+        for room in [&home, &loaded.land.region.rooms[&away]] {
             assert_eq!(room.objects.len(), 3);
             assert!(room.objects[1].spawns_entity());
             assert!(!room.objects[2].spawns_entity());
@@ -1396,14 +1412,14 @@ fn checkpoint_keeps_reforming_ghouls_pending_in_their_original_slots() {
 fn ministry_fixed_residents_keep_their_bodies_and_scaled_health_on_reload() {
     let (base, catalog, pip) = staged_land("minst");
     let (mut journey, home) = Journey::enter(base(), None).unwrap();
-    let prototype = &journey.region.encounters["zombie9"];
-    let (at, index) = find_object(&journey.region, |obj| {
+    let prototype = &journey.land.region.encounters["zombie9"];
+    let (at, index) = find_object(&journey.land.region, |obj| {
         obj.actor
             .as_ref()
             .is_some_and(|actor| actor.ai == "ambush" && actor.variants.contains(&prototype.id))
     });
     // Exercise the rare form regardless of this run's other draws.
-    let resident = &mut journey.region.rooms.get_mut(&at).unwrap().objects[index];
+    let resident = &mut journey.land.region.rooms.get_mut(&at).unwrap().objects[index];
     resident.use_species(prototype);
     resident.initialize_unit(None);
     let full = resident.hp;
@@ -1412,7 +1428,7 @@ fn ministry_fixed_residents_keep_their_bodies_and_scaled_health_on_reload() {
     let original = base();
     let snapshot = entry_save(&original, &journey, &home);
     let (restored, ..) = snapshot.restore(original, catalog, pip).unwrap();
-    let loaded = &restored.region.rooms[&at].objects[index];
+    let loaded = &restored.land.region.rooms[&at].objects[index];
     assert_eq!(loaded.id, prototype.id);
     assert_eq!(loaded.hp, full);
     assert_eq!(loaded.full_health(), full);
@@ -1424,7 +1440,7 @@ fn ministry_fixed_residents_keep_their_bodies_and_scaled_health_on_reload() {
         ([1, 1, 0], [20, 0], [5, 0]),
         ([1, 2, 0], [20, 24], [5, 24]),
     ] {
-        let room = &restored.region.rooms[&key];
+        let room = &restored.land.region.rooms[&key];
         let wall = room.tile(x, y);
         assert!(wall.solid && wall.hp == 0.);
         assert!(!room.tile(open_x, open_y).solid);
@@ -1448,11 +1464,11 @@ fn completed_encounter_stays_absent_on_regeneration_and_reload() {
     assert!(base.rooms[&at].objects[index].spawns_entity());
     let flags = ["cold_death".to_owned(), "mbase_visited".to_owned()].into();
     let (mut journey, home) = Journey::enter_with_triggers(build(), None, &flags).unwrap();
-    journey.campaign.triggers = flags;
-    assert!(!journey.region.rooms[&at].objects[index].spawns_entity());
+    journey.campaign.write().triggers = flags;
+    assert!(!journey.land.region.rooms[&at].objects[index].spawns_entity());
     let save = entry_save(&base, &journey, &home);
     let (loaded, ..) = save.restore(base, catalog, pip).unwrap();
-    assert!(!loaded.region.rooms[&at].objects[index].spawns_entity());
+    assert!(!loaded.land.region.rooms[&at].objects[index].spawns_entity());
 }
 
 #[test]
@@ -1465,11 +1481,11 @@ fn nio_boss_loot_and_key_survive_reload() {
 
     let (base, catalog, pip) = staged_land("nio");
     let (mut journey, home) = Journey::enter(base(), None).unwrap();
-    let (at, index) = find_object(&journey.region, |o| o.id == "bossraider");
-    let mut arena = journey.region.rooms.remove(&at).unwrap();
+    let (at, index) = find_object(&journey.land.region, |o| o.id == "bossraider");
+    let mut arena = journey.land.region.rooms.remove(&at).unwrap();
     arena.objects[index].hp = 0.;
     let mut world = World::new();
-    LootRolls(fastrand::Rng::with_seed(1)).actor(
+    LootRolls::with_seed(1).actor(
         &mut world.commands(),
         (&arena, pip),
         index,
@@ -1479,8 +1495,8 @@ fn nio_boss_loot_and_key_survive_reload() {
     );
     world.flush();
     let drops = world.query::<&Drop>().iter(&world).cloned().collect();
-    journey.drops.insert(at, drops);
-    journey.region.rooms.insert(at, arena);
+    journey.land.drops.insert(at, drops);
+    journey.land.region.rooms.insert(at, arena);
     let reload = |j: &Journey, room: &Room| {
         let original = base();
         let save = entry_save(&original, j, room);
@@ -1488,8 +1504,8 @@ fn nio_boss_loot_and_key_survive_reload() {
         saved.restore(original, catalog, pip).unwrap()
     };
     let (mut loaded, mut home, ..) = reload(&journey, &home);
-    assert_eq!(loaded.region.rooms[&at].objects[index].hp, 0.);
-    let floor = loaded.drops.get_mut(&at).unwrap();
+    assert_eq!(loaded.land.region.rooms[&at].objects[index].hp, 0.);
+    let floor = loaded.land.drops.get_mut(&at).unwrap();
     assert!(floor.iter().any(|d| d.art_name() == "flamer^1"));
     let key = floor.remove(floor.iter().position(|d| d.id == "key_sewer").unwrap());
     let id = catalog.find(key.kind, &key.id, key.variant).unwrap();
@@ -1521,14 +1537,17 @@ fn nio_boss_loot_and_key_survive_reload() {
         .iter()
         .find(|s| s.id == 3)
         .unwrap();
-    assert_eq!(objective.progress(&loaded, catalog, &bag), Some((1, 1)));
+    assert_eq!(
+        objective.progress(&loaded.campaign.read(), catalog, &bag),
+        Some((1, 1))
+    );
     let (returned, home, ..) = reload(&loaded, &home);
     assert!(
         home.objects
             .iter()
             .any(|o| o.code == code && o.lock.level == 0)
     );
-    assert!(returned.drops[&at].iter().all(|d| d.id != key.id));
+    assert!(returned.land.drops[&at].iter().all(|d| d.id != key.id));
 }
 
 #[test]
@@ -1542,6 +1561,7 @@ fn checkpoint_keeps_the_room_left_behind() {
     let (at, cp) = ([3, 0, 0], [2, 0, 0]);
     let (mut journey, mut room) = Journey::enter(tutorial_region(), Some(at)).unwrap();
     let checkpoint = journey
+        .land
         .region
         .rooms
         .get_mut(&cp)
@@ -1552,7 +1572,7 @@ fn checkpoint_keeps_the_room_left_behind() {
         .unwrap();
     checkpoint.opened = true;
     checkpoint.interactive = false;
-    journey.checkpoint = Some((cp, checkpoint.checkpoint_feet()));
+    journey.land.checkpoint = Some((cp, checkpoint.checkpoint_feet()));
     let mut vision = Vision::default();
     vision.enter(&room, at, &Player::new(room.spawn_point().unwrap()));
     let i = room
@@ -1590,7 +1610,7 @@ fn checkpoint_keeps_the_room_left_behind() {
         .clone()
         .resume_visit(tutorial_region(), catalog, pip)
         .unwrap();
-    let chest = &visiting.region.rooms[&at].objects[i];
+    let chest = &visiting.land.region.rooms[&at].objects[i];
     assert_eq!(chest.center, pos.0.to_array());
     assert!((chest.angle - angle).abs() < 1e-5);
     assert_eq!(chest.raised_rank, Some(0));
@@ -1601,7 +1621,7 @@ fn checkpoint_keeps_the_room_left_behind() {
     let entrance = base.start;
     let recovered = missing.restore(tutorial_region(), catalog, pip).unwrap().0;
     assert_eq!(recovered.scene.at, entrance);
-    assert!(recovered.checkpoint.is_none());
+    assert!(recovered.land.checkpoint.is_none());
     assert!(
         JourneySave::snapshot(
             &base,
@@ -1616,14 +1636,14 @@ fn checkpoint_keeps_the_room_left_behind() {
     let saved = disk_copy(&save);
     let (loaded, _, vision, here) = saved.restore(base, catalog, pip).unwrap();
     assert_eq!(loaded.scene.at, cp);
-    assert_eq!(loaded.checkpoint, journey.checkpoint);
+    assert_eq!(loaded.land.checkpoint, journey.land.checkpoint);
     assert!(here.is_empty() && vision.snapshot(at).is_none());
-    let objects = &loaded.region.rooms[&at].objects;
+    let objects = &loaded.land.region.rooms[&at].objects;
     assert_eq!(objects[i].center, room.objects[i].center);
     assert_eq!(objects[i].angle, 0.);
     assert_eq!(objects[i].raised_rank, None);
     assert!(objects[i].opened && !objects[i].has_loot());
-    let restored = &loaded.drops[&at][0];
+    let restored = &loaded.land.drops[&at][0];
     assert_eq!(restored.art_name(), drop.art_name());
     assert_eq!(restored.rotation, Rotation::IDENTITY);
     assert_eq!(restored.angular_velocity, 0.);
@@ -1662,12 +1682,13 @@ fn only_transient_hatchlings_can_be_discarded_without_their_owner() {
 fn trial_revisit_resolves_each_split_from_its_dead_parent_once() {
     let (camp, catalog, pip) = staged_land("rbl");
     let (mut journey, home) = Journey::enter(camp(), None).unwrap();
-    let lobby = *journey.region.trial_origins.values().next().unwrap();
+    let lobby = *journey.land.region.trial_origins.values().next().unwrap();
     let key = journey
+        .land
         .region
         .trial_destination(lobby, "bloatking")
         .unwrap();
-    let mut arena = journey.region.rooms.remove(&key).unwrap();
+    let mut arena = journey.land.region.rooms.remove(&key).unwrap();
     let mut births = World::new();
     let mut parent = arena.trial.as_ref().unwrap().goals[0];
     for _ in 0..2 {
@@ -1679,11 +1700,11 @@ fn trial_revisit_resolves_each_split_from_its_dead_parent_once() {
         parent = child;
     }
     let goals = arena.trial.as_ref().unwrap().goals.clone();
-    journey.region.rooms.insert(key, arena);
-    journey.region.rooms.insert(journey.scene.at, home);
+    journey.land.region.rooms.insert(key, arena);
+    journey.land.region.rooms.insert(journey.scene.at, home);
     let save = JourneySave::snapshot_dormant(&camp(), &journey, &Vision::default()).unwrap();
     let (loaded, ..) = save.resume_visit(camp(), catalog, pip).unwrap();
-    let arena = &loaded.region.rooms[&key];
+    let arena = &loaded.land.region.rooms[&key];
     assert_eq!(arena.trial.as_ref().unwrap().goals, goals);
     assert_eq!(arena.objects[parent].id, "bloat8");
 }
@@ -1694,7 +1715,7 @@ fn an_elite_brood_follows_its_spent_container_after_the_mother_crosses_rooms() {
     let (surface, catalog, pip) = staged_land("surf");
     let (mut journey, mut away) = Journey::enter(surface(), None).unwrap();
     let home = [2, 1, 0];
-    let house = journey.region.rooms.get_mut(&home).unwrap();
+    let house = journey.land.region.rooms.get_mut(&home).unwrap();
     let fridge = house
         .objects
         .iter_mut()
@@ -1703,7 +1724,7 @@ fn an_elite_brood_follows_its_spent_container_after_the_mother_crosses_rooms() {
     fridge.opened = true;
     let _ = fridge.take_loot();
     let container = fridge.code.clone();
-    let mut mother = journey.region.encounters["bloat3"].clone();
+    let mut mother = journey.land.region.encounters["bloat3"].clone();
     let actor = mother.actor.as_mut().unwrap();
     assert!(actor.elite_names.is_some());
     actor.hero = 1;
@@ -1716,19 +1737,19 @@ fn an_elite_brood_follows_its_spent_container_after_the_mother_crosses_rooms() {
     house.objects[origin.1].enabled = false;
     mother.hp = 0.;
     let at = journey.scene.at;
-    let visitor = journey.traffic.install(&mut away, at, origin, mother);
-    let mut child = journey.region.encounters["bloat0"].clone();
+    let visitor = journey.land.traffic.install(&mut away, at, origin, mother);
+    let mut child = journey.land.region.encounters["bloat0"].clone();
     child.code = format!("{}/bloat0/3", away.objects[visitor].code);
     child.summoned = true;
     away.objects.push(child);
-    journey.region.rooms.insert(at, away);
+    journey.land.region.rooms.insert(at, away);
 
     let save = JourneySave::snapshot_dormant(&surface(), &journey, &Vision::default()).unwrap();
     let mut duplicate = save.clone();
     let objects = &mut duplicate
         .rooms
         .iter_mut()
-        .find(|room| room.name == journey.region.rooms[&home].name)
+        .find(|room| room.name == journey.land.region.rooms[&home].name)
         .unwrap()
         .objects;
     let parent = objects.iter().find(|o| o.code == container).unwrap();
@@ -1749,7 +1770,7 @@ fn an_elite_brood_follows_its_spent_container_after_the_mother_crosses_rooms() {
     orphan.flash_objects(surface(), pip).unwrap();
     let (restored, start, ..) = save.restore(surface(), catalog, pip).unwrap();
     assert_eq!(start.objects.len(), visitor);
-    let brood = &restored.region.rooms[&home].objects[origin.1..];
+    let brood = &restored.land.region.rooms[&home].objects[origin.1..];
     assert_eq!(brood.len(), 1);
     assert_eq!(brood[0].code, expected);
 }
@@ -1764,9 +1785,9 @@ fn fridge_ambush_survives_reload_only_until_its_drop() {
     let surface = || crate::content::test_land("surf");
     let at = [2, 1, 0];
     let (mut journey, start) = Journey::enter(surface(), None).unwrap();
-    journey.region.rooms.insert(journey.scene.at, start);
+    journey.land.region.rooms.insert(journey.scene.at, start);
     journey.scene.at = at;
-    let room = journey.region.rooms.remove(&at).unwrap();
+    let room = journey.land.region.rooms.remove(&at).unwrap();
     let authored = room.objects.len();
     let fridge = room
         .objects
@@ -1812,7 +1833,7 @@ fn fridge_ambush_survives_reload_only_until_its_drop() {
         .insert_resource(room)
         .insert_resource(pip)
         .insert_resource(catalog)
-        .insert_resource(play::LootRolls(fastrand::Rng::with_seed(394)))
+        .insert_resource(play::LootRolls::with_seed(394))
         .init_resource::<Time<Fixed>>()
         .add_message::<play::SpatialCue>()
         .add_message::<creature::Alarm>()
@@ -1849,8 +1870,8 @@ fn fridge_ambush_survives_reload_only_until_its_drop() {
     .unwrap();
     let (mut loaded, start, vision, floor) = reload(save);
     assert!(floor.is_empty());
-    assert!(!loaded.region.rooms[&at].objects[fridge].offers_action(&loaded));
-    let house = loaded.region.rooms.get_mut(&at).unwrap();
+    assert!(!loaded.land.region.rooms[&at].objects[fridge].offers_action(&loaded));
+    let house = loaded.land.region.rooms.get_mut(&at).unwrap();
     let enemy = &mut house.objects[authored];
     assert_eq!(enemy.code, code);
     assert_ne!(enemy.center, center.to_array());
@@ -1874,15 +1895,15 @@ fn fridge_ambush_survives_reload_only_until_its_drop() {
         size: pip.pickup_sizes[id],
     };
     let drop = Drop::spill(spec, center, &mut fastrand::Rng::with_seed(1));
-    loaded.drops.insert(at, vec![drop]);
+    loaded.land.drops.insert(at, vec![drop]);
     let save = JourneySave::snapshot_on_entry(&surface(), &loaded, &start, &vision).unwrap();
     let (loaded, _, _, _) = reload(save);
-    let house = &loaded.region.rooms[&at];
+    let house = &loaded.land.region.rooms[&at];
     assert_eq!(house.objects.len(), authored);
     assert!(!house.objects[fridge].offers_action(&loaded));
     assert!(house.objects[fridge].opened && !house.objects[fridge].has_loot());
-    assert_eq!(loaded.drops[&at].len(), 1);
-    assert_eq!(loaded.drops[&at][0].id, *id);
+    assert_eq!(loaded.land.drops[&at].len(), 1);
+    assert_eq!(loaded.land.drops[&at][0].id, *id);
 }
 
 #[test]
@@ -1893,7 +1914,7 @@ fn offscreen_death_keeps_its_story_until_the_first_return() {
     let (base, catalog, pip) = staged_land("hql");
     let (mut journey, home) = Journey::enter(base(), None).unwrap();
     let key = [7, 1, 0];
-    let room = journey.region.rooms.get_mut(&key).unwrap();
+    let room = journey.land.region.rooms.get_mut(&key).unwrap();
     let i = room
         .objects
         .iter()
@@ -1901,6 +1922,7 @@ fn offscreen_death_keeps_its_story_until_the_first_return() {
         .unwrap();
     room.objects[i].remember_corpse();
     journey
+        .land
         .rooms
         .entry(key)
         .or_default()
@@ -1924,7 +1946,7 @@ fn offscreen_death_keeps_its_story_until_the_first_return() {
         let Some(Trigger::Destroy(index, _)) = fired.next() else {
             panic!("missing defeat")
         };
-        let target = &loaded.region.rooms[&key].objects[index];
+        let target = &loaded.land.region.rooms[&key].objects[index];
         assert_eq!(target.script, "zebraKill");
         assert_eq!(target.hp, 0.);
         assert!(fired.next().is_none());
@@ -1960,7 +1982,7 @@ fn checkpoint_remembers_sprung_disarmed_and_lost_traps() {
     room.objects[mines[2]].finish_recovery(false, pip).unwrap();
     room.objects[mines[3]].fall_in_pit();
     let pit = [2, 0, 0];
-    let other = journey.region.rooms.get_mut(&pit).unwrap();
+    let other = journey.land.region.rooms.get_mut(&pit).unwrap();
     let lost = other
         .objects
         .iter()
@@ -1976,7 +1998,7 @@ fn checkpoint_remembers_sprung_disarmed_and_lost_traps() {
         saved.restore(original, catalog, pip).unwrap()
     };
     let (mut loaded, start, ..) = reload(&journey, &room);
-    let objects = &mut loaded.region.rooms.get_mut(&at).unwrap().objects;
+    let objects = &mut loaded.land.region.rooms.get_mut(&at).unwrap().objects;
     let jaws = &mut objects[snares[0]];
     assert!(jaws.opened && jaws.revealed && jaws.interactive && jaws.spawns_entity());
     jaws.opened = false;
@@ -1990,11 +2012,11 @@ fn checkpoint_remembers_sprung_disarmed_and_lost_traps() {
         assert!(spent.finish_recovery(false, pip).is_none());
     }
     let (loaded, ..) = reload(&loaded, &start);
-    let objects = &loaded.region.rooms[&at].objects;
+    let objects = &loaded.land.region.rooms[&at].objects;
     let friendly = &objects[snares[0]];
     assert!(friendly.rearmed && friendly.revealed && !friendly.opened);
     assert!(!objects[mines[3]].spawns_entity());
-    assert!(!loaded.region.rooms[&pit].objects[lost].spawns_entity());
+    assert!(!loaded.land.region.rooms[&pit].objects[lost].spawns_entity());
     assert!(objects[mines[4]].active_trap().is_some());
 }
 
@@ -2006,7 +2028,7 @@ fn triggered_weapon_traps_reload_only_unspent_rounds() {
     let (base, catalog, pip) = staged_land("hql");
     let (mut journey, room) = Journey::enter(base(), None).unwrap();
     let at = [3, 0, 0];
-    let objects = &mut journey.region.rooms.get_mut(&at).unwrap().objects;
+    let objects = &mut journey.land.region.rooms.get_mut(&at).unwrap().objects;
     let gun = objects.iter().position(|o| o.id == "damshot").unwrap();
     let rack = objects.iter().position(|o| o.id == "damgren").unwrap();
     assert!(devices::trigger_payload(&mut objects[gun]));
@@ -2016,7 +2038,7 @@ fn triggered_weapon_traps_reload_only_unspent_rounds() {
     let save = entry_save(&base(), &journey, &room);
     let mut saved = disk_copy(&save);
     let (loaded, ..) = saved.clone().restore(base(), catalog, pip).unwrap();
-    let objects = &loaded.region.rooms[&at].objects;
+    let objects = &loaded.land.region.rooms[&at].objects;
     assert!(objects[gun].opened && !objects[gun].interactive);
     assert_eq!(objects[gun].device.as_ref().unwrap().fired, 1);
     assert!(objects[rack].opened && !objects[rack].interactive);
@@ -2045,16 +2067,16 @@ fn snare_restores_the_current_difficulty_limit() {
         region
     };
     let (mut journey, entry) = Journey::enter(surface(), None).unwrap();
-    let (at, index) = find_object(&journey.region, |o| o.kind == Kind::Snare && o.enabled);
-    let trap = &mut journey.region.rooms.get_mut(&at).unwrap().objects[index];
+    let (at, index) = find_object(&journey.land.region, |o| o.kind == Kind::Snare && o.enabled);
+    let trap = &mut journey.land.region.rooms.get_mut(&at).unwrap().objects[index];
     let cap = trap.hp;
-    let original = journey.region.encounters[&trap.id].hp;
+    let original = journey.land.region.encounters[&trap.id].hp;
     assert!(cap < original * 0.75);
     trap.hp = cap * 0.5;
     let original = surface();
     let saved = entry_save(&original, &journey, &entry);
     let (loaded, ..) = saved.restore(original, catalog, pip).unwrap();
-    assert_eq!(loaded.region.rooms[&at].objects[index].hp, cap);
+    assert_eq!(loaded.land.region.rooms[&at].objects[index].hp, cap);
 }
 
 #[test]

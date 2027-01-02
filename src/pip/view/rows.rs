@@ -102,7 +102,7 @@ pub(in crate::pip) fn sync_rows(
     } else if !rows.is_added() && rows.first == m.offset && m.changed_items.is_empty() {
         return;
     }
-    let Some((bag, stats)) = selected(actor, m.actor) else {
+    let Some((bag, stats)) = m.actor(actor) else {
         return;
     };
     let edge = rows.inventory_edge;

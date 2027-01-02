@@ -23,7 +23,7 @@ impl Field {
         let zones = players
             .filter_map(|(player, stats)| {
                 let radius = stats.inhibitor_range();
-                (stats.health > 0. && radius > 0.).then(|| {
+                (stats.active() && radius > 0.).then(|| {
                     (
                         player.feet + Vec2::Y * (player.height(room) * 0.75),
                         radius * radius,

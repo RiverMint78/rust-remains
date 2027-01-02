@@ -346,12 +346,11 @@ impl Projectile {
     ) {
         let gear = Protection::equipped(bag, &world.catalog, &world.data).during(&world.story, id);
         let out = &mut world.out;
-        if ballistics::misses(
-            player,
+        if !crate::play::ranged::bullet_hits(
             self.shot.precision,
             self.shot.anti_precision,
             distance,
-            ballistics::dexterity(vitals, &gear),
+            ballistics::projectile_dexterity(player, vitals, &gear),
         ) {
             if !self.path.streaming() {
                 out.numbers.write(CombatNumber {
@@ -427,7 +426,7 @@ fn occupied_room_receives_the_unspent_sweep_and_can_hit_a_guest() {
     let (mut from, _) = scene(PlayerId::HOST, 4.);
     let (mut to, guest) = scene(PlayerId(1), 1.);
     let mut journey = Journey::default();
-    journey.region.rooms.insert(east, room);
+    journey.land.region.rooms.insert(east, room);
     journey.set_occupied(east, true);
     from.insert_resource(journey);
     // Two tiles per step. Only the lower pellet hits during the remaining
@@ -458,7 +457,7 @@ fn occupied_room_receives_the_unspent_sweep_and_can_hit_a_guest() {
     assert_eq!(from.query::<&Projectile>().iter(&from).count(), 0);
     let mut journey = from.remove_resource::<Journey>().unwrap();
     journey.scene.at = east;
-    let mut active = journey.region.rooms.remove(&east).unwrap();
+    let mut active = journey.land.region.rooms.remove(&east).unwrap();
     journey.deliver(Some(&mut active), &mut to.commands());
     to.flush();
     to.insert_resource(journey);

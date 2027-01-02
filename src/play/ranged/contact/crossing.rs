@@ -178,7 +178,12 @@ impl Flight {
                 Sample::Targets => {}
             }
             if let Some(hit) = target(arc.previous, at, &self.crossed) {
-                self.crossed.push(hit.passed());
+                self.crossed.push(match hit {
+                    ShotTarget::Object(i, _) | ShotTarget::Switch(i) => {
+                        Passed::Prop(i, room.objects[i].generation())
+                    }
+                    ShotTarget::Charge(_, id) => Passed::Body(toss::Body::Charge(id)),
+                });
                 if arc.state.stopped() {
                     self.pierce = 0.;
                 } else {

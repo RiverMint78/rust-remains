@@ -3,7 +3,7 @@
 use super::*;
 use crate::creature::support::{Board, ShelfSource};
 use crate::{
-    creature::{CreatureData, Passed, Penetration, SlimeSurface, WallContact},
+    creature::{CreatureData, Passed, Penetration, ResidentMark, SlimeSurface, WallContact},
     pip_data::PipData,
 };
 use burst::{Burst, Tail};
@@ -20,7 +20,7 @@ struct Blast {
 pub(in crate::play) struct Window {
     pub(super) shots: Vec<ranged::IncomingShot>,
     impacts: Vec<RemoteHit>,
-    marks: Vec<crate::creature::ResidentMark>,
+    marks: Vec<ResidentMark>,
     surfaces: Vec<SlimeSurface>,
     scanned_objects: usize,
     reports: Vec<(Pursuit, f32)>,
@@ -85,7 +85,7 @@ impl Window {
             let (edge, dir) = shot.pending_edge().unwrap();
             if let Some((to, entry)) = journey.projectile_passage(active, key, edge, dir) {
                 shot.arrive(entry);
-                journey.move_shot(to, shot);
+                journey.land.move_shot(to, shot);
             } else if let Some(hit) = shot.detonate_here() {
                 self.next.push(Blast::local(hit));
             }
@@ -97,7 +97,7 @@ impl Window {
                     return true;
                 };
                 if let Some((to, _)) = item.resolve_exit(journey, active, key, dir) {
-                    journey.move_toss(to, item.clone(), *hp, None);
+                    journey.land.move_toss(to, item.clone(), *hp, None);
                     return false;
                 }
                 !item.spent()
@@ -109,6 +109,11 @@ impl Window {
             || !self.reports.is_empty()
             || !self.shots.is_empty()
             || !self.next.is_empty()
+    }
+
+    fn explode(&mut self, hit: Burst, pulses: u8, entrance: Option<Pursuit>) {
+        self.tails.extend(hit.tail(pulses));
+        self.next.push(Blast { hit, entrance });
     }
 
     fn advance(
@@ -128,12 +133,6 @@ impl Window {
             }
             tail.left > 0
         });
-        let mut explode = |hit: Burst, pulses, entrance| {
-            if let Some(tail) = hit.tail(pulses) {
-                self.tails.push(tail);
-            }
-            self.next.push(Blast { hit, entrance });
-        };
         let near = |room: &Room, scan: &mut hazards::proximity::Scan| {
             mines
                 .targets
@@ -150,18 +149,13 @@ impl Window {
                 return true;
             }
             let spec = &data.toss[&obj.id];
-            if !obj.opened && obj.hp > 0. {
-                if clock.mine_tripped(frames, obj, spec, |scan| near(room, scan)) {
-                    room.objects[*index].arm_countdown();
-                }
-                return true;
-            }
-            let obj = &mut room.objects[*index];
             let point = obj.center.into();
             if let Some(hit) =
-                clock.step_offscreen(obj, spec, frames, &mut |key, gain| sound(point, key, gain))
+                clock.step_offscreen(room, *index, spec, frames, near, &mut |key, gain| {
+                    sound(point, key, gain)
+                })
             {
-                explode(hit, spec.pulses, None);
+                self.explode(hit, spec.pulses, None);
                 motion.remove_body(*index);
                 return false;
             }
@@ -199,7 +193,7 @@ impl Window {
                     |scan| near(room, scan),
                     &mut |key, gain| sound(point, key, gain),
                 ) {
-                    explode(hit, spec.pulses, *entrance);
+                    self.explode(hit, spec.pulses, *entrance);
                     motion.support_lost |= item.placed();
                 } else if hp.is_none() && item.deployed() {
                     *hp = Some(Health(item.charge_hp(data, catalog)));
@@ -223,9 +217,7 @@ impl Window {
         {
             if !item.spent() {
                 let spec = &data.toss[catalog.get(item.gear).name.as_ref()];
-                let hit = item.burst(spec);
-                self.tails.extend(hit.tail(spec.pulses));
-                self.next.push(Blast::local(hit));
+                self.explode(item.burst(spec), spec.pulses, None);
             }
         }
     }
@@ -258,22 +250,30 @@ impl Window {
 
 // A piercing round needs the actual armor before the first scheduled AI
 // step. Build the same controller once, without advancing it on a hit.
-fn wake_resident(
+fn wake_resident<'a>(
     room: &Room,
     index: usize,
     data: &CreatureData,
     hardcore: bool,
-    units: &mut BTreeMap<usize, SleepingCreature>,
+    units: &'a mut BTreeMap<usize, SleepingCreature>,
     guns: &mut BTreeMap<usize, SleepingTurret>,
-) {
+    bosses: Option<&'a mut BTreeMap<usize, SleepingCreature>>,
+) -> Option<&'a mut SleepingCreature> {
     use std::collections::btree_map::Entry;
+    if let Some(boss) = bosses.and_then(|b| b.get_mut(&index)) {
+        return Some(boss);
+    }
     let obj = &room.objects[index];
-    if obj.kind == Kind::Creature
-        && let Entry::Vacant(slot) = units.entry(index)
-        && data.entries.contains_key(&obj.id)
-    {
-        slot.insert(SleepingCreature::new(room, obj, data, hardcore));
-    } else if obj.is_turret()
+    if obj.kind == Kind::Creature {
+        return match units.entry(index) {
+            Entry::Occupied(unit) => Some(unit.into_mut()),
+            Entry::Vacant(slot) if data.entries.contains_key(&obj.id) => {
+                Some(slot.insert(SleepingCreature::new(room, obj, data, hardcore)))
+            }
+            Entry::Vacant(_) => None,
+        };
+    }
+    if obj.is_turret()
         && let Entry::Vacant(slot) = guns.entry(index)
         && let Some(spec) = data.turrets.get(&obj.id)
     {
@@ -284,6 +284,7 @@ fn wake_resident(
             travel: None,
         });
     }
+    None
 }
 
 fn broadcast(
@@ -311,6 +312,10 @@ fn broadcast(
 }
 
 impl SleepingCreature {
+    fn receives_environment(&self, obj: &Object) -> bool {
+        obj.enabled && !obj.broken && !self.brain.intangible()
+    }
+
     /// Match the LowProfile component of the live actor. Defeated units
     /// have a different body and use Remains instead.
     fn stance(&self, obj: &Object, stats: &crate::creature::Stats) -> (Vec2, Vec2) {
@@ -464,6 +469,7 @@ impl ResidentsAtRest {
                 hardcore,
                 &mut self.creatures,
                 &mut self.turrets,
+                None,
             );
         }
         self.after.scanned_objects = room.objects.len();
@@ -474,19 +480,12 @@ impl ResidentsAtRest {
         let window = &mut self.after;
         window.marks.clear();
         window.surfaces.clear();
-        let mark = |index: usize, (center, size): (Vec2, Vec2), vx| {
+        let mark = |index: usize, center| {
             let obj = &room.objects[index];
             if !obj.combat_target() || obj.hp <= 0. {
                 return None;
             }
-            Some(crate::creature::ResidentMark {
-                generation: obj.generation(),
-                index,
-                center,
-                half: size * 0.5,
-                group: Group::of(obj)?,
-                vx,
-            })
+            ResidentMark::at(index, obj, center)
         };
         let mut radio = crate::creature::Radio::default();
         for (&i, unit) in &mut self.creatures {
@@ -494,15 +493,12 @@ impl ResidentsAtRest {
             if unit.health.alive()
                 && unit.brain.opponent_visible()
                 && !self.arrivals.contains_key(&i)
+                && let Some(actor) = mark(i, unit.position.0)
             {
-                let obj = &room.objects[i];
-                let stats = &data.entries[&obj.id].stats;
-                if let Some(actor) = mark(i, unit.stance(obj, stats), unit.brain.velocity().x) {
-                    if let Some(surface) = SlimeSurface::of(actor, &unit.brain, stats) {
-                        window.surfaces.push(surface);
-                    }
-                    window.marks.push(actor);
-                }
+                let stats = &data.entries[&room.objects[i].id].stats;
+                window
+                    .marks
+                    .push(actor.track(&unit.brain, stats, &mut window.surfaces));
             }
         }
         // Passive contact is independent of faction, facing and AI locks.
@@ -525,9 +521,7 @@ impl ResidentsAtRest {
         }
         for (&i, unit) in &mut self.turrets {
             radio.report(&mut unit.mount.hostility, room, data, i, unit.position.0);
-            window
-                .marks
-                .extend(mark(i, (unit.position.0, room.objects[i].size.into()), 0.));
+            window.marks.extend(mark(i, unit.position.0));
         }
         // Reports name an attacker, not the player's current room or
         // position. Resolve them locally before a body can cross an exit.
@@ -617,7 +611,7 @@ impl ResidentsAtRest {
         field.refresh(room, emitters);
         for (&i, unit) in &mut self.creatures {
             let obj = &room.objects[i];
-            if !obj.enabled || obj.broken || !unit.health.alive() || unit.brain.intangible() {
+            if !unit.health.alive() || !unit.receives_environment(obj) {
                 continue;
             }
             let bounds = unit.stance(obj, &data.entries[&obj.id].stats);
@@ -682,7 +676,7 @@ impl ResidentsAtRest {
 
     // Like the active controller, pause actor-local clocks until arrival.
     // External contacts (traps, bullets, spikes) can still hit these bodies.
-    fn bodies_mut(
+    pub(super) fn bodies_mut(
         &mut self,
         include_arrivals: bool,
     ) -> impl Iterator<Item = (usize, &mut SleepingCreature, Option<&mut Remains>)> {
@@ -723,7 +717,7 @@ impl ResidentsAtRest {
         for (i, unit, body) in self.bodies_mut(false) {
             if let Some((species, data)) = pulse {
                 let obj = &room.objects[i];
-                if obj.enabled && !obj.broken && !unit.brain.intangible() {
+                if unit.receives_environment(obj) {
                     if !obj.is_boss() && !obj.in_wave() {
                         unit.brain.finish_resident_action();
                     }
@@ -731,7 +725,7 @@ impl ResidentsAtRest {
                         room,
                         unit.position.0,
                         obj,
-                        body.as_ref().map(|b| b.size),
+                        body.as_deref(),
                         species,
                     );
                     unit.brain.ailments.soak(wet, data);
@@ -749,17 +743,21 @@ impl ResidentsAtRest {
 
 pub(in crate::play) fn active(journey: Res<Journey>) -> bool {
     #[cfg(feature = "client")]
-    if journey.evacuation.is_some() {
+    if journey.land.evacuation.is_some() {
         return true;
     }
-    journey.schedule.active() || journey.traffic.pending()
+    journey.land.running()
+}
+
+impl LandState {
+    pub(super) fn running(&self) -> bool {
+        self.schedule.active() || self.traffic.pending()
+    }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(in crate::play) struct Effects<'w, 's> {
     pub(super) players: loot::Recipients<'w, 's>,
-    #[cfg(feature = "coop")]
-    pub(super) rooms: Option<ResMut<'w, active::Rooms>>,
     pub(super) data: Res<'w, PipData>,
     pub(super) catalog: Res<'w, Catalog>,
     art: Option<Res<'w, crate::pulse::PulseData>>,
@@ -771,38 +769,16 @@ pub(in crate::play) struct Effects<'w, 's> {
 }
 
 impl Effects<'_, '_> {
-    fn participants(&self) -> impl Iterator<Item = loot::Participant<'_>> {
-        loot::participants(
-            &self.players,
-            #[cfg(feature = "coop")]
-            self.rooms.as_deref(),
-        )
-    }
-
     // A gunshot identifies the occupied room it came from. With no such
     // route, an unattended siren can alert enemies to any party on the land.
     fn pacified(&self, route: Option<&Neighbour>, brain: Option<&Brain>) -> bool {
-        let players = self.participants().filter_map(|(at, p)| {
+        let players = self.players.participants().filter_map(|(at, p)| {
             route
                 .is_none_or(|r| at == r.remote())
                 .then_some((p.id, p.stats, p.senses))
         });
         crate::creature::Senses::party_pacifies(players, brain.map(|b| &b.hostility))
     }
-}
-
-pub(super) fn participant<'a>(
-    players: &'a loot::Recipients,
-    #[cfg(feature = "coop")] rooms: Option<&'a active::Rooms>,
-    owner: PlayerId,
-) -> loot::Participant<'a> {
-    loot::participants(
-        players,
-        #[cfg(feature = "coop")]
-        rooms,
-    )
-    .min_by_key(|(_, p)| (*p.id != owner, *p.id))
-    .expect("a running land has a player")
 }
 
 pub(in crate::play) fn step(
@@ -812,75 +788,69 @@ pub(in crate::play) fn step(
     live: Query<(&Brain, &Health)>,
     mut effects: Effects,
     mut sounds: Local<Vec<SpatialCue>>,
-    #[cfg(feature = "coop")] seat: Option<Res<coop::Listening>>,
+    seat: Option<Res<Listening>>,
     mut mines: Local<MineSamples>,
     mut field: Local<health::ExposureField>,
 ) {
     let journey = &mut *journey;
     // The local audio mix must not change how far the simulation hears alarms.
-    let Some((here, lead)) = effects.participants().next() else {
+    let Some((here, lead)) = effects.players.participants().next() else {
         return;
     };
     let ear_mult = lead.stats.ear_mult();
     let hardcore = lead.stats.difficulty == 4;
-    let listener = (here.unwrap_or(journey.scene.at), lead.actor.feet);
-    #[cfg(feature = "coop")]
-    let listener = seat
-        .and_then(|seat| effects.participants().find(|(_, p)| *p.id == seat.0))
-        .map_or(listener, |(at, p)| {
-            (at.unwrap_or(journey.scene.at), p.actor.feet)
-        });
+    let (at, feet) = seat
+        .and_then(|seat| {
+            effects
+                .players
+                .participants()
+                .find(|(_, p)| *p.id == seat.0)
+        })
+        .map_or((here, lead.actor.feet), |(at, p)| (at, p.actor.feet));
+    let listener = (at.unwrap_or(journey.scene.at), feet);
     let dt = time.delta_secs();
     #[cfg(feature = "coop")]
     let mut recovered = effects.receipts.taken.get_cursor_current();
-    let batch = journey.schedule.begin(journey.scene.at);
-    let mut simulate = |land: &mut Journey, active: Option<&mut Room>, batch: &scheduler::Batch| {
-        let frame = dynamics::Step {
-            dt,
-            active,
-            ear_mult,
-            hardcore,
-            listener,
-            effects: &mut effects,
-            sounds: &mut sounds,
-            mines: &mut mines,
+    let batch = journey.land.schedule.begin(journey.scene.at);
+    let mut simulate =
+        |journey: &mut Journey, active: Option<&mut Room>, batch: &scheduler::Batch| {
+            let frame = dynamics::Step {
+                dt,
+                active,
+                ear_mult,
+                hardcore,
+                listener,
+                effects: &mut effects,
+                sounds: &mut sounds,
+                mines: &mut mines,
+            };
+            simulate_rooms(journey, batch, frame, &live, &mut field);
         };
-        simulate_rooms(land, batch, frame, &live, &mut field);
-    };
     simulate(journey, Some(&mut room), &batch);
     #[cfg(feature = "client")]
     journey.step_evacuation(scheduler::OTHER_ROOMS - batch.keys().len(), |old, batch| {
         simulate(old, None, batch);
     });
     #[cfg(feature = "coop")]
-    if let Some(rooms) = effects.rooms.as_deref_mut() {
-        // The campaign consumes the trigger here; the recipient's HUD and
-        // shortcut selection consume the pickup in their own room.
-        for item in recovered.read(&effects.receipts.taken) {
-            if let Some(world) = rooms
-                .live
-                .values_mut()
-                .find(|w| w.resource::<coop::Session>().present(item.owner))
-            {
-                world.write_message(item.clone());
-            }
-        }
-    }
+    effects
+        .players
+        .forward_pickups(recovered.read(&effects.receipts.taken));
     if !sounds.is_empty() {
-        #[cfg(feature = "coop")]
-        if let Some(room) = effects
-            .rooms
-            .as_mut()
-            .and_then(|rooms| rooms.live.get_mut(&listener.0))
-        {
+        if let Some(room) = effects.players.remote(at) {
             room.write_message_batch(sounds.drain(..));
-            return;
+        } else {
+            effects.sounds.write_batch(sounds.drain(..));
         }
-        effects.sounds.write_batch(sounds.drain(..));
     }
 }
 
 impl RoomMotion {
+    fn corpse_slot(&self, index: usize) -> Option<usize> {
+        self.corpses
+            .iter()
+            .position(|(prop, _, body)| prop.0 == index && body.intact())
+    }
+
     // All background damage, including shots and moving bodies, must
     // commit the same one-shot door transition as the active damage pass.
     pub(super) fn hit_wall(&mut self, room: &mut Room, hit: &crate::breakable::WallHit) -> bool {
@@ -924,7 +894,7 @@ fn simulate_rooms(
     // Enemy rounds commit contact in FixedPostUpdate, before this tick's
     // room selection. Settle those hits without advancing the sleeping room.
     for &key in &batch.suspended {
-        let Some(entry) = journey.rooms.get_mut(&key) else {
+        let Some(entry) = journey.land.rooms.get_mut(&key) else {
             continue;
         };
         entry.stop_pursuits();
@@ -933,7 +903,6 @@ fn simulate_rooms(
         }
         let mut residents = std::mem::take(entry);
         let first_event = residents.motion.pending.len();
-        let mut impacts = std::mem::take(&mut residents.after.impacts);
         let edges = Earshot::between(journey, frame.active.as_deref(), key, frame.listener);
         let earshot = edges.as_ref();
         let source = ScheduledRoom { key, earshot };
@@ -942,31 +911,31 @@ fn simulate_rooms(
             source,
             &mut residents,
             &mut frame,
-            |bodies, out, _| {
-                bodies.commit_contacts(&mut impacts, out);
+            |bodies, out| {
+                bodies.commit_contacts(out);
                 bodies.check_supports(out);
             },
         );
         residents.commit_breaches(first_event, journey, source, &mut frame);
-        *journey.rooms.get_mut(&key).unwrap() = residents;
+        *journey.land.rooms.get_mut(&key).unwrap() = residents;
     }
     let mut pursuers = dynamics::Pursuers::default();
     let frames = frame.dt * REFERENCE_HZ;
     for &key in batch.keys() {
         let edges = Earshot::between(journey, frame.active.as_deref(), key, frame.listener);
         let earshot = edges.as_ref();
-        let Some(entry) = journey.rooms.get_mut(&key) else {
+        let Some(entry) = journey.land.rooms.get_mut(&key) else {
             continue;
         };
         entry.after.bells.retain_mut(|bell| {
             if bell.pulse(frames)
                 && let Some(listener) = earshot
             {
-                listener.siren(&mut frame, &journey.region, bell.origin);
+                listener.siren(&mut frame, &journey.land.region, bell.origin);
             }
             bell.active()
         });
-        let Some(room) = journey.region.rooms.get_mut(&key) else {
+        let Some(room) = journey.land.region.rooms.get_mut(&key) else {
             continue;
         };
         if entry.motion.revision.is_none() {
@@ -982,9 +951,9 @@ fn simulate_rooms(
         if entry.after.alert.due(frames)
             && encounters::call_reserve(
                 room,
-                &journey.region.encounters,
+                &journey.land.region.encounters,
                 &mut entry.after.alert,
-                &mut frame.effects.rolls.0,
+                &mut frame.effects.rolls.rng(),
                 ReserveCall::Alarm,
             )
         {
@@ -1013,10 +982,11 @@ fn simulate_rooms(
         let source = ScheduledRoom { key, earshot };
         if !entry.motion.devices.is_empty() {
             entry.advance_devices(room, source, &mut frame, |drop| {
-                journey.drops.entry(key).or_default().push(drop);
+                journey.land.drops.entry(key).or_default().push(drop);
             });
         }
         let drops = journey
+            .land
             .drops
             .get(&key)
             .map(Vec::as_slice)
@@ -1045,25 +1015,23 @@ fn simulate_rooms(
         finish_arrivals(&mut residents);
         if reforming {
             residents.finish_revivals(
-                journey.region.rooms.get_mut(&key).unwrap(),
+                journey.land.region.rooms.get_mut(&key).unwrap(),
                 &frame.effects.species,
             );
         }
         residents.commit_breaches(first_event, journey, source, &mut frame);
         if residents.motion.scene.is_some()
             && !residents.motion.needs_solver(
-                &journey.region.rooms[&key],
-                journey.drops.get(&key).map_or(&[], Vec::as_slice),
+                &journey.land.region.rooms[&key],
+                journey.land.drops.get(&key).map_or(&[], Vec::as_slice),
                 frame.dt,
             )
         {
             residents.motion.recycle(journey);
         }
-        *journey.rooms.get_mut(&key).unwrap() = residents;
+        *journey.land.rooms.get_mut(&key).unwrap() = residents;
     }
-    if journey.traffic.pending() {
-        journey.deliver(frame.active, &mut frame.effects.commands);
-    }
+    journey.deliver(frame.active, &mut frame.effects.commands);
 }
 
 impl Window {
@@ -1075,7 +1043,7 @@ impl Window {
         frame: &mut dynamics::Step,
         arrivals: &mut BTreeMap<usize, Emergence>,
     ) {
-        let room = journey.region.rooms.get_mut(&key).unwrap();
+        let room = journey.land.region.rooms.get_mut(&key).unwrap();
         let obj = &mut room.objects[index];
         if !matches!(obj.kind, Kind::Door | Kind::Container) {
             return;
@@ -1093,22 +1061,22 @@ impl Window {
         };
         self.alert.signal();
         self.bells.push(bell);
-        let difficulty = journey
-            .campaign
-            .runs
-            .get(&room.region)
-            .map(|run| run.room_difficulty(room, key, journey.region.difficulty_per_row));
+        let difficulty = journey.campaign.read().run_difficulty(
+            room,
+            key,
+            journey.land.region.difficulty_per_row,
+        );
         traps::release_cells(
             room,
-            &journey.region.encounters,
+            &journey.land.region.encounters,
             difficulty,
-            &mut frame.effects.rolls.0,
+            &mut frame.effects.rolls.rng(),
             |index, _, timer| {
                 arrivals.insert(index, timer);
             },
         );
         if let Some(listener) = earshot {
-            listener.siren(frame, &journey.region, bell.origin);
+            listener.siren(frame, &journey.land.region, bell.origin);
         }
         if let Some(active) = frame.active.as_deref() {
             let effects = &frame.effects;
@@ -1148,13 +1116,11 @@ impl Neighbour {
     }
 
     fn send(&self, effects: &mut Effects, event: impl Message) {
-        #[cfg(feature = "coop")]
-        if !self.main {
-            let rooms = effects.rooms.as_mut().unwrap();
-            rooms.live.get_mut(&self.key).unwrap().write_message(event);
-            return;
+        if let Some(room) = effects.players.remote(self.remote()) {
+            room.write_message(event);
+        } else {
+            effects.commands.write_message(event);
         }
-        effects.commands.write_message(event);
     }
 }
 
@@ -1170,7 +1136,8 @@ fn a_guest_hears_their_neighbour_without_rerouting_the_alarm() {
     let mut map = Journey::default();
     let main = crate::creature::tests::arena();
     for x in 1..=4 {
-        map.region
+        map.land
+            .region
             .rooms
             .insert([x, 0, 0], crate::creature::tests::arena());
     }
@@ -1225,7 +1192,7 @@ impl Earshot {
         let source = if key == journey.scene.at {
             current
         } else {
-            journey.region.rooms.get(&key)?
+            journey.land.region.rooms.get(&key)?
         };
         let [x, y, z] = key;
         let mut routes = smallvec::SmallVec::new();
@@ -1238,7 +1205,7 @@ impl Earshot {
             let room = if main {
                 current
             } else {
-                &journey.region.rooms[&dest]
+                &journey.land.region.rooms[&dest]
             };
             let offset = match (x - dest[0], y - dest[1]) {
                 (-1, 0) => Vec2::NEG_X * source.columns as f32,
@@ -1359,7 +1326,7 @@ fn contact_hazards(
     let data = &frame.effects.species;
     let mut hits = Vec::new();
     let ScheduledRoom { key, earshot } = source;
-    let room = journey.region.rooms.get_mut(&key).unwrap();
+    let room = journey.land.region.rooms.get_mut(&key).unwrap();
     let motion = &mut residents.motion;
     let sensors = std::mem::take(&mut motion.sensors);
     for &index in sensors.keys() {
@@ -1373,16 +1340,15 @@ fn contact_hazards(
         for (&i, unit) in &mut residents.creatures {
             let obj = &room.objects[i];
             // The live ImpactBodies query excludes intangible residents.
-            if unit.brain.intangible() || !jaws.overlaps((unit.position.0, obj.size.into())) {
+            if unit.brain.intangible() {
                 continue;
             }
-            let stats = &data.entries[&obj.id].stats;
-            if !jaws.catches_resident(obj, unit.health, &unit.brain, stats)
-                || !jaws.overlaps(unit.stance(obj, stats))
-            {
+            let Some(species) =
+                jaws.resident_at(obj, unit.position.0, unit.health, &unit.brain, data)
+            else {
                 continue;
-            }
-            let raw = unit.brain.snap_jaws(&mut jaws, stats);
+            };
+            let raw = unit.brain.snap_jaws(&mut jaws, &species.stats);
             hits.push((
                 i,
                 Contact::Hazard {
@@ -1409,28 +1375,27 @@ fn contact_hazards(
         }
     }
     motion.sensors = sensors;
-    let room = &journey.region.rooms[&key];
+    let room = &journey.land.region.rooms[&key];
     let mut reforming = false;
     if pulse {
         for (index, unit, body) in residents.bodies_mut(false) {
             let obj = &room.objects[index];
-            if !obj.enabled || obj.broken || unit.brain.intangible() {
+            if !unit.receives_environment(obj) {
                 continue;
             }
-            let corpse = body.map(|body| {
+            // A lethal hit earlier in this step may have lowered the body.
+            let wet = unit.brain.ailments.burning()
+                && unit
+                    .brain
+                    .resident_water(room, unit.position.0, obj, body.as_deref(), data);
+            if let Some(body) = body {
                 let feet = unit.position.0 - Vec2::Y * body.size.y * 0.5;
                 reforming |= body.step_revival(|cue| {
                     if let Some(listener) = earshot {
                         listener.play(frame.sounds, feet, cue, 1.);
                     }
                 });
-                body.size
-            });
-            // A lethal hit earlier in this step may have lowered the body.
-            let wet = unit.brain.ailments.burning()
-                && unit
-                    .brain
-                    .resident_water(room, unit.position.0, obj, corpse, data);
+            }
             let burned =
                 unit.brain
                     .ailments
@@ -1465,13 +1430,43 @@ fn contact_hazards(
         }
     }
     if !hits.is_empty() {
-        with_targets(journey, source, residents, frame, |bodies, out, _| {
+        with_targets(journey, source, residents, frame, |bodies, out| {
             for (index, hit) in hits {
                 bodies.resolve_hit(index, hit, out);
             }
         });
     }
     reforming
+}
+
+// Flying charges and rounds meet the same living bodies. Dormant rooms
+// without a resident snapshot still have the authored positions.
+fn living_targets<'a>(
+    room: &'a Room,
+    species: &'a CreatureData,
+    creatures: Option<&'a BTreeMap<usize, SleepingCreature>>,
+    turrets: Option<&'a BTreeMap<usize, SleepingTurret>>,
+    eligible: impl Fn(usize, &Object) -> bool + 'a,
+) -> impl Iterator<Item = (usize, (Vec2, Vec2), Option<&'a Brain>, Option<&'a Turret>)> + 'a {
+    room.objects.iter().enumerate().filter_map(move |(i, obj)| {
+        if !obj.combat_target() || obj.hp <= 0. || !obj.spawns_entity() || !eligible(i, obj) {
+            return None;
+        }
+        if let Some(unit) = creatures.and_then(|units| units.get(&i)) {
+            return unit.exposed().then(|| {
+                let pose = unit.stance(obj, &species.entries[&obj.id].stats);
+                (i, pose, Some(&unit.brain), None)
+            });
+        }
+        let gun = turrets.and_then(|guns| guns.get(&i));
+        let center = gun.map_or(obj.center.into(), |gun| gun.position.0);
+        Some((
+            i,
+            (center, obj.size.into()),
+            None,
+            gun.map(|gun| &gun.mount),
+        ))
+    })
 }
 
 // Fuses, periodic effects and proximity scans run in place. Only an actual
@@ -1521,31 +1516,17 @@ fn advance_timers(
     // Sample only when a flying fuse requests it. Stationary mines test
     // feet, but a thrown grenade can also hit a head or a wall turret.
     let contact = |room: &Room, point: Vec2, side: i32| {
-        room.objects.iter().enumerate().any(|(i, obj)| {
-            if !obj.combat_target() || !obj.spawns_entity() {
-                return false;
-            }
-            let (center, size) = if let Some(unit) = residents.creatures.get(&i) {
-                if !unit.exposed() {
-                    return false;
-                }
-                let stats = &effects.species.entries[&obj.id].stats;
-                unit.stance(obj, stats)
-            } else {
-                if obj.hp <= 0. {
-                    return false;
-                }
-                let center = residents
-                    .turrets
-                    .get(&i)
-                    .map_or(obj.center.into(), |gun| gun.position.0);
-                (center, obj.size.into())
-            };
+        living_targets(
+            room,
+            &effects.species,
+            Some(&residents.creatures),
+            Some(&residents.turrets),
+            |_, _| true,
+        )
+        .any(|(i, bounds, ..)| {
+            let obj = &room.objects[i];
             let rotation = (obj.angle != 0.).then(|| Rotation::radians(obj.angle));
-            crate::physics::inside_rect(point - center, size, rotation.as_ref())
-                && obj
-                    .fuse_profile(&effects.species)
-                    .is_some_and(|(target, _, _)| target != side)
+            obj.intercepts_grenade(&effects.species, point, side, bounds, rotation.as_ref())
         })
     };
     after.advance(
@@ -1570,65 +1551,47 @@ fn resolve_impacts(
     residents: &mut ResidentsAtRest,
     frame: &mut dynamics::Step,
 ) {
-    let ScheduledRoom { key, earshot } = source;
     let frames = frame.dt * REFERENCE_HZ;
-    let after = &mut residents.after;
     let boxes = residents.motion.boxes.values().any(|(velocity, _, fall)| {
         !fall.launch_overlaps.is_empty()
-            || velocity.length_squared() / SPEED_UNIT.powi(2) >= crate::creature::BOX_DAMAGE_SPEED2
+            || boxes::impact_speed2(velocity.0) >= crate::creature::BOX_DAMAGE_SPEED2
     });
-    if after.has_impacts() || boxes {
-        let mut impacts = std::mem::take(&mut after.impacts);
-        let mut blasts = std::mem::take(&mut after.next);
-        let mut reports = std::mem::take(&mut after.reports);
-        with_targets(journey, source, residents, frame, |bodies, out, shots| {
-            for (route, volume) in reports.drain(..) {
+    if residents.after.has_impacts() || boxes {
+        with_targets(journey, source, residents, frame, |bodies, out| {
+            // Existing blasts and new shots land now. Chain reactions wait one step.
+            let mut blasts = std::mem::take(&mut out.after.next);
+            for &(route, volume) in &out.after.reports {
                 bodies.investigate(route.exit, volume, Some(route), out);
             }
+            out.after.reports.clear();
             if boxes && !bodies.protected {
-                for (index, raw, impulse, player) in bodies.box_hits(&out.effects.species) {
+                for (index, raw, velocity, player) in bodies.box_hits(&out.effects.species) {
                     bodies.resolve_hit(
                         index,
                         Contact::Box {
                             raw,
-                            impulse,
+                            velocity,
                             player,
                         },
                         out,
                     );
                 }
             }
-            bodies.commit_contacts(&mut impacts, out);
+            bodies.commit_contacts(out);
+            let mut shots = std::mem::take(&mut out.after.shots);
             shots.retain_mut(|shot| bodies.step_shot(shot, frames, &mut blasts, out));
-            for blast in blasts.drain(..) {
-                if let Some(listener) = earshot {
-                    let shake = blast
-                        .hit
-                        .offscreen_feedback(bodies.room, &mut |sample, volume| {
-                            listener.play(out.sounds, blast.hit.center, sample, volume)
-                        });
-                    if shake > 0. {
-                        let impulse = vec2(fastrand::f32() * 8. - 4., 0.8) * shake;
-                        for r in &listener.routes {
-                            r.send(out.effects, CameraImpulse(impulse));
-                        }
-                    }
-                }
-                if !blast.hit.repeat && blast.hit.effects.credits_player() {
-                    let reach = blast.hit.feedback(bodies.room, &mut |_, _| {}).1;
-                    bodies.investigate(blast.hit.center, reach, blast.entrance, out);
-                }
+            out.after.shots = shots;
+            for blast in blasts {
                 bodies.apply(blast, out);
             }
             bodies.check_supports(out);
         });
-        residents.after.reports = reports;
-        residents.after.impacts = impacts;
     }
     journey
+        .land
         .region
         .rooms
-        .get_mut(&key)
+        .get_mut(&source.key)
         .unwrap()
         .advance_water(frames);
 }
@@ -1640,7 +1603,7 @@ pub(super) fn wall_hits(
     frame: &mut dynamics::Step,
     hits: Vec<(usize, WallContact)>,
 ) {
-    with_targets(journey, source, residents, frame, |bodies, out, _| {
+    with_targets(journey, source, residents, frame, |bodies, out| {
         for (index, wall) in hits {
             bodies.resolve_hit(index, Contact::Wall(wall), out);
         }
@@ -1654,58 +1617,60 @@ fn with_targets(
     source: ScheduledRoom,
     residents: &mut ResidentsAtRest,
     frame: &mut dynamics::Step,
-    resolve: impl FnOnce(&mut Targets, &mut Outcome, &mut Vec<ranged::IncomingShot>),
+    resolve: impl FnOnce(&mut Targets, &mut Outcome),
 ) {
     let ScheduledRoom { key, earshot } = source;
     let effects = &mut *frame.effects;
-    let room = journey.region.rooms.get_mut(&key).unwrap();
-    let after = &mut residents.after;
-    let motion = &mut residents.motion;
-    let mut floor = Vec::new();
-    let mut defeated = Vec::new();
+    let room = journey.land.region.rooms.get_mut(&key).unwrap();
     let mut bodies = Targets {
         earshot,
         protected: room.has_live_boss(),
         drops: journey
+            .land
             .drops
             .get_mut(&key)
             .map_or(&mut [], Vec::as_mut_slice),
         room,
-        motion,
+        motion: &mut residents.motion,
         units: &mut residents.creatures,
         guns: &mut residents.turrets,
-        bosses: journey.bosses.get_mut(&key),
+        bosses: journey.land.bosses.get_mut(&key),
     };
+    let mut campaign = journey.campaign.write();
     let mut out = Outcome {
-        triggers: &mut journey.campaign.triggers,
+        triggers: &mut campaign.triggers,
         material_sounds: &mut journey.scene.material_sounds,
         effects,
         sounds: frame.sounds,
         ear_mult: frame.ear_mult,
         hardcore: frame.hardcore,
-        defeated: &mut defeated,
-        chain: &mut after.next,
-        tails: &mut after.tails,
-        floor: &mut floor,
+        after: &mut residents.after,
+        defeated: Vec::new(),
+        floor: Vec::new(),
     };
-    resolve(&mut bodies, &mut out, &mut after.shots);
+    resolve(&mut bodies, &mut out);
+    let Outcome {
+        defeated,
+        mut floor,
+        ..
+    } = out;
     if !defeated.is_empty() {
-        let limit = journey.loot_limit();
-        let difficulty = journey.difficulty_at(&journey.region.rooms[&key], key, &effects.data);
-        let room = journey.region.rooms.get_mut(&key).unwrap();
+        let limit = journey.land.loot_limit();
+        let difficulty = campaign.loot_difficulty(
+            &journey.land.region,
+            &journey.land.region.rooms[&key],
+            key,
+            &effects.data,
+        );
+        let room = journey.land.region.rooms.get_mut(&key).unwrap();
         for (index, center, owner) in defeated {
-            let (_, player) = participant(
-                &effects.players,
-                #[cfg(feature = "coop")]
-                effects.rooms.as_deref(),
-                owner,
-            );
+            let (_, player) = effects.players.participant(owner);
             if let Some(request) = loot::offscreen_loot(
                 room,
                 index,
                 center,
                 (difficulty, limit),
-                &mut journey.campaign.book_drops,
+                &mut campaign.book_drops,
                 &mut effects.rolls,
                 &effects.data,
                 loot::Opener {
@@ -1717,7 +1682,7 @@ fn with_targets(
             ) {
                 encounters::release(
                     room,
-                    &journey.region.encounters,
+                    &journey.land.region.encounters,
                     &request,
                     &effects.data,
                     &mut effects.rolls,
@@ -1726,7 +1691,7 @@ fn with_targets(
         }
     }
     if !floor.is_empty() {
-        journey.drops.entry(key).or_default().extend(floor);
+        journey.land.drops.entry(key).or_default().extend(floor);
     }
 }
 
@@ -1748,14 +1713,14 @@ struct Outcome<'a, 'w, 's> {
     effects: &'a mut Effects<'w, 's>,
     ear_mult: f32,
     hardcore: bool,
-    defeated: &'a mut Vec<(usize, Vec2, PlayerId)>,
-    chain: &'a mut Vec<Blast>,
-    tails: &'a mut Vec<Tail>,
-    floor: &'a mut Vec<Drop>,
+    after: &'a mut Window,
+    defeated: Vec<(usize, Vec2, PlayerId)>,
+    floor: Vec<Drop>,
 }
 
 impl Targets<'_> {
-    fn commit_contacts(&mut self, impacts: &mut Vec<RemoteHit>, out: &mut Outcome) {
+    fn commit_contacts(&mut self, out: &mut Outcome) {
+        let mut impacts = std::mem::take(&mut out.after.impacts);
         for impact in impacts.drain(..) {
             match impact {
                 RemoteHit::Signal(index) => {
@@ -1778,6 +1743,7 @@ impl Targets<'_> {
                 }
             }
         }
+        out.after.impacts = impacts;
     }
 }
 
@@ -1792,6 +1758,25 @@ enum RemoteHit {
 pub(crate) enum ResidentDevice {
     Switch(usize),
     Charge(usize, toss::TossId),
+}
+
+impl RoomMotion {
+    fn live_charges(&self) -> impl Iterator<Item = (usize, &toss::Toss)> {
+        self.projectiles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.hp?.alive().then_some((i, &p.item)))
+    }
+}
+
+impl Object {
+    // An authored corpse may still carry spawn HP before first activation.
+    // Once it exists, only a boss room shields the remains.
+    fn shielded_offscreen(&self, boss_room: bool) -> bool {
+        self.kind == Kind::Training
+            || self.hp > 0. && self.starts_dead()
+            || boss_room && (self.kind == Kind::Creature || self.is_turret())
+    }
 }
 
 impl ParkedToss {
@@ -1821,7 +1806,7 @@ impl ResidentDevice {
     }
 }
 
-impl Journey {
+impl LandState {
     pub(crate) fn resident_devices(
         &self,
         key: RoomKey,
@@ -1846,9 +1831,8 @@ impl Journey {
             .get(&key)
             .filter(move |_| faction != toss::Body::CHARGE_FACTION)
             .into_iter()
-            .flat_map(|cache| cache.motion.projectiles.iter().enumerate())
-            .filter(|(_, p)| p.hp.as_ref().is_some_and(Health::alive))
-            .map(|(i, p)| (ResidentDevice::Charge(i, p.item.id), p.item.bounds()));
+            .flat_map(|cache| cache.motion.live_charges())
+            .map(|(i, item)| (ResidentDevice::Charge(i, item.id), item.bounds()));
         props.chain(charges)
     }
 
@@ -1886,37 +1870,15 @@ impl Journey {
         let cache = self.rooms.get(&key);
         let room = &self.region.rooms[&key];
         let protected = room.has_live_boss();
-        let living = room.objects.iter().enumerate().filter_map(move |(i, obj)| {
-            if !obj.combat_target()
-                || obj.hp <= 0.
-                || !obj.mechanical_trap()
-                    && (protected || obj.kind != Kind::Creature && !obj.is_turret())
-                || !obj.spawns_entity()
-                || obj.starts_dead()
-                || !eligible(i, obj)
-            {
-                return None;
-            }
-            if let Some(unit) = cache.and_then(|c| c.creatures.get(&i)) {
-                if !unit.exposed() {
-                    return None;
-                }
-                let (center, size) = unit.stance(obj, &species.entries[&obj.id].stats);
-                return Some((
-                    i,
-                    Rect::from_center_size(center, size),
-                    Some(&unit.brain),
-                    None,
-                ));
-            }
-            let turret = cache.and_then(|c| c.turrets.get(&i));
-            let center = turret.map_or(obj.center.into(), |t| t.position.0);
-            Some((
-                i,
-                Rect::from_center_size(center, obj.size.into()),
-                None,
-                turret.map(|t| &t.mount),
-            ))
+        let living = living_targets(
+            room,
+            species,
+            cache.map(|c| &c.creatures),
+            cache.map(|c| &c.turrets),
+            move |i, obj| !obj.shielded_offscreen(protected) && eligible(i, obj),
+        )
+        .map(|(i, (center, size), brain, gun)| {
+            (i, Rect::from_center_size(center, size), brain, gun)
         });
         // Unit.die removes the former allegiance. Use the body's current
         // pose, not the spawn point, and never add it to the AI's marks.
@@ -1948,12 +1910,8 @@ impl Journey {
             let unit = if obj.hp <= 0. {
                 cache
                     .motion
-                    .corpses
-                    .iter_mut()
-                    .find(|(prop, _, body)| prop.0 == index && body.intact())
-                    .map(|(_, unit, _)| unit)
-            } else if let Some(boss) = self.bosses.get_mut(&key).and_then(|b| b.get_mut(&index)) {
-                Some(boss)
+                    .corpse_slot(index)
+                    .map(|slot| &mut cache.motion.corpses[slot].1)
             } else {
                 wake_resident(
                     room,
@@ -1962,8 +1920,8 @@ impl Journey {
                     pen.stats.difficulty == 4,
                     &mut cache.creatures,
                     &mut cache.turrets,
-                );
-                cache.creatures.get_mut(&index)
+                    self.bosses.get_mut(&key),
+                )
             };
             let hp = unit.as_ref().map_or(obj.hp, |u| u.health.0);
             let mount = cache.turrets.get_mut(&index).map(|t| &mut t.mount);
@@ -1999,10 +1957,7 @@ impl Journey {
     ) {
         if let Some(cache) = self.rooms.get_mut(&key) {
             let hit = burst::resident_blast(at, spec, splash, faction, effects);
-            if let Some(tail) = hit.tail(spec.pulses) {
-                cache.after.tails.push(tail);
-            }
-            cache.after.next.push(Blast::local(hit));
+            cache.after.explode(hit, spec.pulses, None);
         }
     }
 }
@@ -2026,7 +1981,7 @@ enum Contact<'a> {
     },
     Box {
         raw: f32,
-        impulse: Vec2,
+        velocity: Vec2,
         player: Option<PlayerId>,
     },
     Shot(&'a mut ranged::IncomingShot),
@@ -2034,11 +1989,10 @@ enum Contact<'a> {
 
 impl Blast {
     fn local(hit: Burst) -> Self {
-        Self::from_shot(hit, None)
-    }
-
-    fn from_shot(hit: Burst, entrance: Option<Pursuit>) -> Self {
-        Self { hit, entrance }
+        Self {
+            hit,
+            entrance: None,
+        }
     }
 }
 

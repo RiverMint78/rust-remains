@@ -12,7 +12,7 @@ use crate::{
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::NoFrustumCulling,
-    ecs::{entity_disabling::Disabled, system::SystemParam},
+    ecs::system::SystemParam,
     mesh::{PrimitiveTopology, VertexAttributeValues},
     prelude::*,
     sprite_render::AlphaMode2d,
@@ -32,11 +32,11 @@ impl Plugin for PaintPlugin {
 // ViewParts, which offsets avatar sprites by the predicted pose every frame.
 #[derive(Component)]
 #[relationship(relationship_target = SprayCan)]
-struct CanOf(Entity);
+pub(super) struct CanOf(Entity);
 
 #[derive(Component)]
 #[relationship_target(relationship = CanOf, linked_spawn)]
-struct SprayCan(Entity);
+pub(super) struct SprayCan(Entity);
 
 #[derive(Component)]
 struct Can {
@@ -163,23 +163,19 @@ fn spray(
         &Pointer,
         Option<&SprayCan>,
     )>,
-    disabled: Query<&SprayCan, With<Disabled>>,
     mut cans: Query<(&mut Can, &mut Sprite, &mut Transform)>,
     marks: Query<(), With<Marks>>,
     (catalog, pip, room): (Res<Catalog>, Res<PipData>, Res<Room>),
     story: Res<crate::story::StoryState>,
     time: Res<Time>,
 ) {
-    for can in &disabled {
-        supplies.commands.entity(can.0).despawn();
-    }
     // Commands are deferred. Two new batches in one tick need distinct layers.
     let mut next = marks.iter().len();
     let frames = time.delta_secs() * REFERENCE_HZ;
     for (owner, &id, actor, bag, stats, input, pointer, held) in &players {
         let active = bag
             .active_paint()
-            .filter(|_| stats.health > 0. && stats.can_attack())
+            .filter(|_| stats.active() && stats.can_attack())
             .and_then(|item| pip.entry(catalog.get(item)).paint);
         let Some(rgb) = active else {
             if let Some(can) = held {

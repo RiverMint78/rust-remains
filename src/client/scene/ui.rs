@@ -1,4 +1,4 @@
-//! The room owns the HUD and its input. The window shapes text and lays out
+//! The client view owns the HUD. The window shapes text and lays out
 //! the same tree, including ordered spans and rows inserted while scrolling.
 use crate::{
     client::{FlashFill, InkOutline, target::Target},
@@ -7,7 +7,7 @@ use crate::{
 use bevy::{
     ecs::{change_detection::Tick, entity::EntityHashMap},
     prelude::*,
-    text::LineHeight,
+    text::{FontHinting, LineHeight},
     ui::FocusPolicy,
 };
 
@@ -27,7 +27,8 @@ impl Interface {
         &mut self,
         room: &mut World,
         shell: &mut World,
-        cameras: &[(Entity, Entity)],
+        local: Entity,
+        camera: Entity,
     ) {
         let now = room.increment_change_tick();
         let mut roots = room
@@ -35,12 +36,10 @@ impl Interface {
         for (root, target) in roots.iter(room) {
             // Only campaign captions, lessons and cutscenes have no explicit
             // target. They stay with the host, even if a guest arrived first.
-            if let Some(&(_, camera)) = cameras.iter().find(|(id, _)| {
-                target.map_or_else(
-                    || room.get::<super::GuestView>(*id).is_none(),
-                    |t| t.0 == *id,
-                )
-            }) {
+            if target.map_or_else(
+                || room.get::<super::GuestView>(local).is_none(),
+                |t| t.0 == local,
+            ) {
                 self.publish_node(room, shell, root, Some(camera), now);
             }
         }
@@ -117,6 +116,7 @@ impl Interface {
         update.copy::<TextSpan>();
         update.copy::<TextLayout>();
         update.copy::<TextFont>();
+        update.copy::<FontHinting>();
         update.copy::<TextColor>();
         update.copy::<LineHeight>();
         update.copy::<InkOutline>();
@@ -209,7 +209,12 @@ fn window_keeps_hud_rows_and_returns_layout_to_their_room() {
         .spawn((Node::default(), UiTargetCamera(cameras[1].0)))
         .id();
     let label = room
-        .spawn((ChildOf(hud), Text::new("Ammo"), InkOutline))
+        .spawn((
+            ChildOf(hud),
+            Text::new("Ammo"),
+            FontHinting::Enabled,
+            InkOutline,
+        ))
         .id();
     let a = room.spawn((ChildOf(label), TextSpan::new("A"))).id();
     let b = room.spawn((ChildOf(label), TextSpan::new("B"))).id();
@@ -219,13 +224,13 @@ fn window_keeps_hud_rows_and_returns_layout_to_their_room() {
     room.entity_mut(label).insert(line);
 
     let mut ui = Interface::default();
-    ui.publish(&mut room, &mut shell, &[cameras[1], cameras[0]]);
-    let root = ui.nodes[&panel].entity;
+    ui.publish(&mut room, &mut shell, cameras[1].0, cameras[1].1);
+    assert!(!ui.nodes.contains_key(&panel));
     let row = ui.nodes[&hud].entity;
     let text = ui.nodes[&label].entity;
     let first = ui.nodes[&a].entity;
     let second = ui.nodes[&b].entity;
-    assert_eq!(shell.get::<UiTargetCamera>(root).unwrap().0, cameras[0].1);
+    assert_eq!(shell.get::<FontHinting>(text), Some(&FontHinting::Enabled));
     assert_eq!(shell.get::<UiTargetCamera>(row).unwrap().0, cameras[1].1);
     assert_eq!(
         shell.get::<FitLine>(text).unwrap().trailing,
@@ -248,15 +253,12 @@ fn window_keeps_hud_rows_and_returns_layout_to_their_room() {
         .remove::<InkOutline>()
         .replace_children(&[b, a]);
     room.get_mut::<TextSpan>(b).unwrap().0 = "C".into();
-    ui.publish(&mut room, &mut shell, &cameras);
+    ui.publish(&mut room, &mut shell, cameras[1].0, cameras[1].1);
     assert_eq!(&shell.get::<Children>(text).unwrap()[..], &[second, first]);
     assert_eq!(shell.get::<TextSpan>(second).unwrap().0, "C");
     assert!(shell.get::<InkOutline>(text).is_none());
 
-    ui.publish(&mut room, &mut shell, &cameras[1..]);
-    assert!(shell.get_entity(root).is_err());
-    assert!(shell.get_entity(text).is_ok());
-    ui.publish(&mut room, &mut shell, &cameras[..1]);
+    ui.publish(&mut room, &mut shell, cameras[0].0, cameras[0].1);
     let root = ui.nodes[&panel].entity;
     assert!(shell.get_entity(text).is_err());
     assert!(shell.get_entity(root).is_ok());

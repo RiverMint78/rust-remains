@@ -42,7 +42,11 @@ pub(super) fn install(app: &mut App) {
                 .after(draw)
                 .before(crate::pulse::RenderPulse)
                 .run_if(any_with_component::<Pet>),
-            animate_flash.run_if(any_with_component::<Flash>),
+            (
+                flash.run_if(on_message::<GhostFlash>),
+                animate_flash.run_if(any_with_component::<Flash>),
+            )
+                .chain(),
         )
             .run_if(resource_exists::<Artwork>),
     );
@@ -263,12 +267,14 @@ fn owl_muzzle(
 #[derive(Component)]
 struct Flash(f32);
 
-pub(super) fn flash(commands: &mut Commands, center: Vec2) {
-    commands.spawn((
-        Terrain,
-        Flash(0.),
-        Transform::from_translation(center.extend(7.1)),
-    ));
+fn flash(mut commands: Commands, mut flashes: MessageReader<GhostFlash>) {
+    for &GhostFlash(center) in flashes.read() {
+        commands.spawn((
+            crate::client::ViewEffect,
+            Flash(0.),
+            Transform::from_translation(center.extend(7.1)),
+        ));
+    }
 }
 
 // The placement emitter's glow changes on each frame independently of the

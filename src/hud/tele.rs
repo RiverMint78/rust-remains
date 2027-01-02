@@ -87,7 +87,7 @@ fn project(info: &HoverInfo, view: &ViewOf) -> Option<(Vec2, ThrowAim)> {
     let point = camera
         .world_to_viewport(transform, (center + info.motion_offset(entity)).extend(0.))
         .ok()?;
-    Some((point / info.ui.0, aim))
+    Some((point / super::camera_scale(camera), aim))
 }
 
 fn port_marker(
@@ -104,16 +104,23 @@ fn port_marker(
         let projected = info.viewer(view).and_then(|(player, camera, tr)| {
             let (origin, state) = player.stats.spells.port_marker?;
             let pos = camera.world_to_viewport(tr, origin.extend(0.)).ok()?;
-            Some((pos, state, camera.target_scaling_factor().unwrap_or(1.)))
+            Some((
+                port_transform(
+                    pos,
+                    super::camera_scale(camera),
+                    camera.target_scaling_factor().unwrap_or(1.),
+                ),
+                state,
+            ))
         });
-        let Some((pos, state, dpi)) = projected else {
+        let Some((placement, state)) = projected else {
             vis.set_if_neq(Visibility::Hidden);
             continue;
         };
         vis.set_if_neq(Visibility::Inherited);
         // Camera.setKoord follows the projected center. Keep the marker at
         // least native size in compact windows, and follow the HUD above HD.
-        transform.set_if_neq(port_transform(pos, info.ui.0, dpi));
+        transform.set_if_neq(placement);
         if image.0 != frames.0[state] {
             image.0.clone_from(&frames.0[state]);
         }

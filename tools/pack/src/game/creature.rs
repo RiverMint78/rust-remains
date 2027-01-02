@@ -73,7 +73,7 @@ pub(super) fn compile(
     scene: &Path,
     art: &Path,
     sound_dir: &Path,
-    pip: &rust_remains::pip_data::PipData,
+    pip: &rust_remains::pip_data::PipTable,
 ) -> Result<Vec<u8>> {
     let dir = art.join("creatures");
     // Artwork.load gives precedence to vector canvases. Resolve sizes with
@@ -99,7 +99,7 @@ pub(super) fn compile(
             return Err(format!("invalid portrait bounds {}", icon.path).into());
         }
     }
-    let mut data = CreatureData {
+    let mut data = rust_remains::creature::CreatureTable {
         captive: captive(&dir.join("captive.csv"))?,
         ..Default::default()
     };

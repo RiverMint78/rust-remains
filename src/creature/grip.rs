@@ -3,7 +3,7 @@
 use super::*;
 use crate::play::{Journey, TeleGuard};
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct EnemyLift {
     source: Entity,
     pub(crate) faction: i32,
@@ -11,6 +11,7 @@ pub(crate) struct EnemyLift {
 }
 
 // A ghoul pulls its target repeatedly but never gets a throwable Grip.
+#[derive(Clone)]
 enum Spell {
     Pull,
     Throw(Caster),
@@ -282,7 +283,7 @@ impl Grip {
                 if actor.resisting_lift() {
                     *left = left.saturating_sub(1);
                 }
-                if *left <= 1 || battle.control_locked || battle.vitals.health <= 0. {
+                if *left <= 1 || battle.control_locked || !battle.vitals.active() {
                     return false;
                 }
                 actor.support = None;
@@ -387,7 +388,7 @@ pub(in crate::creature) fn ward_cleanup(
     controllers: Query<(&Brain, &Health)>,
 ) {
     for (target, lift, player) in &held {
-        if player.is_some_and(|stats| stats.health <= 0.)
+        if player.is_some_and(|stats| !stats.active())
             || !controllers.get(lift.source).is_ok_and(|(brain, health)| {
                 health.alive()
                     && match lift.spell {
@@ -424,7 +425,7 @@ pub(in crate::creature) fn wall_damage(
     )>,
 ) {
     for (entity, &id, mut flight, mut player, mut stats, mut bag, mut focus) in &mut players {
-        if !flight.active_in(journey.scene.at) || stats.health <= 0. {
+        if !flight.active_in(journey.scene.at) || !stats.active() {
             commands.entity(entity).remove::<Thrown>();
             continue;
         }

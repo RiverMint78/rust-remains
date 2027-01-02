@@ -401,7 +401,7 @@ fn player_rounds_hit_placed_charges_across_a_room_seam() {
         let room = crate::creature::tests::arena();
         let next = [1, 0, 0];
         let mut journey = Journey::default();
-        journey.region.rooms.insert(next, room.clone());
+        journey.land.region.rooms.insert(next, room.clone());
         let data = world.resource::<crate::pip_data::PipData>();
         let at = vec2(1., 2.5);
         let charge = || {
@@ -451,7 +451,7 @@ fn player_rounds_hit_placed_charges_across_a_room_seam() {
                 .push(Passed::Body(toss::Body::Charge(charges[0].id)));
         }
         for item in charges {
-            journey.move_toss(next, item, Some(Health(hp)), None);
+            journey.land.move_toss(next, item, Some(Health(hp)), None);
         }
         for shot in shots.ordinary.iter_mut().chain(&mut shots.through) {
             shot.path.gunner = crate::pulse::Gunner::Player(crate::play::PlayerId::HOST);
@@ -476,6 +476,7 @@ fn player_rounds_hit_placed_charges_across_a_room_seam() {
             assert_eq!(
                 world
                     .resource::<Journey>()
+                    .land
                     .resident_devices(next, 2, 1)
                     .count(),
                 expected,
@@ -500,7 +501,7 @@ fn incoming_magic_ray_obeys_the_same_material_sound_gate_as_local_fire() {
         cell.hp = 100.;
         cell.threshold = 0.;
         let mut journey = Journey::default();
-        journey.region.rooms.insert([1, 0, 0], next);
+        journey.land.region.rooms.insert([1, 0, 0], next);
         world.insert_resource(room);
         world.insert_resource(journey);
         let mut shots = Flights::default();
@@ -522,7 +523,7 @@ fn incoming_magic_ray_obeys_the_same_material_sound_gate_as_local_fire() {
         for _ in 0..3 {
             tick.run(&mut world);
         }
-        let next = &world.resource::<Journey>().region.rooms[&[1, 0, 0]];
+        let next = &world.resource::<Journey>().land.region.rooms[&[1, 0, 0]];
         assert!(next.tiles[2 * 8 + 1].hp < 100., "{weapon} missed");
         assert_eq!(
             world.resource::<Messages<SpatialCue>>().len(),
@@ -542,7 +543,7 @@ fn rocket_ownership_and_remaining_travel_survive_crossing() {
     world.insert_resource(room.clone());
     let mut journey = Journey::default();
     let next = [1, 0, 0];
-    journey.region.rooms.insert(next, room.clone());
+    journey.land.region.rooms.insert(next, room.clone());
     world.insert_resource(journey);
 
     let mut shots = Flights::default();

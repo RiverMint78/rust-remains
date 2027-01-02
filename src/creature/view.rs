@@ -4,7 +4,6 @@ use crate::{
     client::{FramePlacement, ScreenBlend},
     motion::ControlHistory,
 };
-use bevy::camera::visibility::RenderLayers;
 use bevy::ecs::system::EntityCommands;
 use bevy::platform::collections::HashMap;
 use bevy::render::render_resource::TextureFormat;
@@ -262,8 +261,7 @@ struct Cast {
     alpha: f32,
     scale: f32,
     mirror: bool,
-    defeat_frame: Option<u8>,
-    layers: Option<RenderLayers>,
+    after_step: bool,
 }
 
 impl Default for Cast {
@@ -277,8 +275,7 @@ impl Default for Cast {
             alpha: 1.,
             scale: 1.,
             mirror: false,
-            defeat_frame: None,
-            layers: None,
+            after_step: false,
         }
     }
 }
@@ -308,6 +305,26 @@ pub(crate) fn clear_room_effects(world: &mut World) {
     clear::<ghoul::Wave>(world);
 }
 
+pub(super) fn messages(app: &mut App) {
+    app.add_message::<ElectricArc>()
+        .add_message::<StatusParticle>()
+        .add_message::<Flash>()
+        .add_message::<Metal>()
+        .add_message::<SummonBurst>()
+        .add_message::<Fleck>()
+        .add_message::<HitFx>();
+}
+
+#[cfg(feature = "coop")]
+pub(crate) fn phase(room: &World) -> f32 {
+    room.resource::<opponents::Population>().phase
+}
+
+#[cfg(feature = "coop")]
+pub(crate) fn set_phase(view: &mut World, phase: f32) {
+    view.get_resource_or_init::<opponents::Population>().phase = phase;
+}
+
 pub(super) fn install(app: &mut App) {
     app.init_resource::<Bodies>();
     app.add_systems(
@@ -320,13 +337,6 @@ pub(super) fn install(app: &mut App) {
             .chain()
             .run_if(resource_exists::<AssetServer>),
     );
-    app.add_message::<ElectricArc>()
-        .add_message::<StatusParticle>()
-        .add_message::<Flash>()
-        .add_message::<Metal>()
-        .add_message::<SummonBurst>()
-        .add_message::<Fleck>()
-        .add_message::<HitFx>();
     app.add_systems(
         Update,
         (

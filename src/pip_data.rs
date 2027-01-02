@@ -65,8 +65,10 @@ pub struct TitleData {
     pub fields: BTreeMap<String, Field>,
 }
 
-#[derive(Serialize, Deserialize, Resource, Default)]
-pub struct PipData {
+pub type PipData = crate::content::Table<PipTable>;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct PipTable {
     /// Ordered sections, families and species. Discoveries belong to the player.
     pub bestiary: Vec<BestiaryEntry>,
     /// Invent.nextItem follows source order, independent of inventory sorting.

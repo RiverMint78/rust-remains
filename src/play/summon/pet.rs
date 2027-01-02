@@ -47,7 +47,7 @@ impl Rush {
     }
 }
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 #[cfg_attr(feature = "client", require(Transient))]
 pub(crate) struct Pet {
     pub(in crate::play) room: Option<crate::room::RoomKey>,
@@ -70,15 +70,6 @@ pub(crate) struct Pet {
 }
 
 impl Pet {
-    #[cfg(all(feature = "client", feature = "coop"))]
-    pub(in crate::play) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
-        self.order = match self.order {
-            Order::Attack(old) => target(old).map(Order::Attack).unwrap_or_default(),
-            Order::Automatic(old) => target(old).map(Order::Automatic).unwrap_or_default(),
-            order => order,
-        };
-    }
-
     pub(super) fn spinning(&self) -> bool {
         self.fighting || !matches!(self.rush, Rush::Idle)
     }
@@ -333,13 +324,17 @@ pub(super) fn sync(
         // Conversation requirements in NPC.as read currentPet, including when
         // the pet is temporarily unable to follow the player into a room.
         if owner == PlayerId::HOST
-            && journey.campaign.triggers.contains("pet/phoenix")
+            && journey.campaign.read().triggers.contains("pet/phoenix")
                 != (selected == Some(Kind::Phoenix))
         {
             if selected == Some(Kind::Phoenix) {
-                journey.campaign.triggers.insert("pet/phoenix".into());
+                journey
+                    .campaign
+                    .write()
+                    .triggers
+                    .insert("pet/phoenix".into());
             } else {
-                journey.campaign.triggers.remove("pet/phoenix");
+                journey.campaign.write().triggers.remove("pet/phoenix");
             }
         }
         let live = selected.filter(|&k| stats.pets.active(k) && stats.health > 0.);

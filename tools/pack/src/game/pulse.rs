@@ -23,7 +23,7 @@ struct Cell {
 
 pub(super) fn compile(work: &Path, art: &Path) -> Result<Vec<u8>> {
     let [width, height] = dimensions(&art.join("pulse.png"))?;
-    let mut data = PulseData::default();
+    let mut data = rust_remains::pulse::PulseTable::default();
     let mut clips = BTreeMap::new();
     for row in csv::Reader::from_path(work.join("frames.csv"))?.deserialize::<Cell>() {
         let cell = row?;

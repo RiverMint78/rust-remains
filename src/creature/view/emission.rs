@@ -3,12 +3,10 @@
 use super::*;
 use crate::{
     client::{
-        FlashSprites, GuestView, PlayerView,
+        FlashSprites, PlayerView,
         particles::{self, Animation, Cloud, Particle},
-        view_layer,
     },
     play::{PlayerEmission, TrapEffect, TrapVisual, vision::Vision},
-    story::StoryState,
     vector::Artwork,
 };
 
@@ -164,7 +162,7 @@ impl Emitter<'_, '_, '_> {
                     fade: e.alph != 0,
                     fade_in: e.fade_in,
                     premultiplied_tint,
-                    defeat_frame: cast.defeat_frame,
+                    after_step: cast.after_step,
                     animation: if e.anim == 0 {
                         Animation::Still
                     } else {
@@ -194,9 +192,6 @@ impl Emitter<'_, '_, '_> {
             if e.cloud {
                 entity.insert(Cloud::new(position, shown));
             }
-            if let Some(layers) = &cast.layers {
-                entity.insert(layers.clone());
-            }
             if let Some(handle) = material {
                 entity.insert(SpriteMaterial(handle.clone()));
             } else if let Some(handle) = flash_material {
@@ -207,6 +202,16 @@ impl Emitter<'_, '_, '_> {
 
     fn player(&mut self, emission: &PlayerEmission) {
         match *emission {
+            PlayerEmission::DefeatSpark(at) => self.cast(
+                "die_spark",
+                1,
+                at,
+                Cast {
+                    spread: Vec2::X * (120. / TILE),
+                    after_step: true,
+                    ..default()
+                },
+            ),
             PlayerEmission::Poison(pos) => self.scatter("poison", pos),
             PlayerEmission::Flame(pos) => self.scatter("flame", pos),
             PlayerEmission::Fetter(pos) => self.scatter("slow", pos),
@@ -340,15 +345,14 @@ impl Emitter<'_, '_, '_> {
 pub(super) fn emit(
     commands: Commands,
     (server, blend, flash_art): (Res<Artwork>, Res<ScreenBlend>, Res<FlashSprites>),
-    (mut sheets, mut last_defeat): (Local<HashMap<String, Handle<Image>>>, Local<u8>),
+    mut sheets: Local<HashMap<String, Handle<Image>>>,
     (room, journey, visit): (
         Res<Room>,
         Res<crate::play::Journey>,
         Res<crate::play::RoomVisit>,
     ),
     data: Res<CreatureData>,
-    story: Res<StoryState>,
-    cameras: Query<(&PlayerView, Has<GuestView>)>,
+    camera: Query<&PlayerView>,
     players: Query<(&PlayerId, &Vision, &Player)>,
     props: Query<(&Prop, &Position)>,
     creatures: Query<(&Prop, &Brain)>,
@@ -371,27 +375,6 @@ pub(super) fn emit(
         );
     }
 
-    // UnitPlayer.animate emits once per source frame when 120 < 205 - n < 170.
-    // A render frame may span zero or several of those frames.
-    let now = story.defeat.floor().min(84.) as u8;
-    if now > *last_defeat
-        && let Some((_, _, player)) = players.iter().find(|p| *p.0 == PlayerId::HOST)
-    {
-        let origin = player.feet + Vec2::X * (20. * f32::from(player.facing) / TILE);
-        for frame in (*last_defeat + 1).max(36)..=now {
-            fx.cast(
-                "die_spark",
-                1,
-                origin,
-                Cast {
-                    spread: Vec2::X * (120. / TILE),
-                    defeat_frame: Some(frame),
-                    ..default()
-                },
-            );
-        }
-    }
-    *last_defeat = now;
     for &crate::play::RemoteUnlock(target) in messages.unlocks.read() {
         if let Ok((prop, center)) = props.get(target) {
             // Interact.shine staggers the animation of ten stationary glints.
@@ -465,20 +448,16 @@ pub(super) fn emit(
         {
             continue;
         }
-        // Footsteps draw above the exploration mask. Share a single ring
-        // only between cameras whose observer cannot see its source.
-        let layers = if let Some(at) = ripple.unseen {
-            let visible_to = cameras.iter().filter_map(|(view, guest)| {
-                let (_, vision, _) = players.get(view.owner).ok()?;
-                (!vision.sees_unit(at)).then(|| view_layer(guest))
-            });
-            let Some(layers) = visible_to.reduce(|a, b| a | b) else {
-                continue;
-            };
-            Some(layers)
-        } else {
-            None
-        };
+        // Footsteps draw above the mask only while their source is unseen.
+        if let Some(at) = ripple.unseen
+            && !camera
+                .single()
+                .ok()
+                .and_then(|view| players.get(view.owner).ok())
+                .is_some_and(|(_, vision, _)| !vision.sees_unit(at))
+        {
+            continue;
+        }
         fx.cast(
             ripple.name,
             1,
@@ -486,7 +465,6 @@ pub(super) fn emit(
             Cast {
                 spread: Vec2::splat(40. / TILE),
                 alpha: ripple.alpha,
-                layers,
                 ..default()
             },
         );

@@ -386,7 +386,7 @@ fn airborne(
 
 fn attach(
     story: Res<crate::story::StoryState>,
-    players: Query<(&Player, &PlayerId, &Inventory, Has<crate::play::Downed>)>,
+    players: Query<(&Player, &PlayerId, &Inventory, &crate::play::Vitals)>,
     catalog: Res<Catalog>,
     data: Res<PipData>,
     server: Res<crate::vector::Artwork>,
@@ -400,8 +400,8 @@ fn attach(
     )>,
 ) {
     for (owner, mut held, mut sprite, mut visibility, mut mask) in &mut views {
-        let (player, &id, inventory, down) = players.get(owner.0).unwrap();
-        if down
+        let (player, &id, inventory, stats) = players.get(owner.0).unwrap();
+        if stats.downed.is_some()
             || story
                 .for_actor(id)
                 .is_some_and(|s| !s.control || s.pose().is_some())

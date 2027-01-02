@@ -49,7 +49,7 @@ impl StrokeView<'_, '_> {
         };
 
         // Snap the image quad to physical pixels, not the path inside it.
-        let scale = dpi * canvas.ui.0;
+        let scale = dpi * canvas.scale;
         let radius = 0.5 * width * scale;
         if !radius.is_finite() || radius <= 0. {
             self.hide(stroke);

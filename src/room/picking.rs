@@ -33,8 +33,10 @@ impl Object {
     }
 }
 
-#[derive(Resource, Default, Serialize, Deserialize)]
-pub struct Silhouettes {
+pub type Silhouettes = crate::content::Table<PickingTable>;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct PickingTable {
     pub props: BTreeMap<String, PropMasks>,
     pub loot: BTreeMap<String, Mask>,
 }

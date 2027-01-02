@@ -5,15 +5,18 @@ use crate::catalog::Kind;
 
 impl Journey {
     pub(crate) fn patient_recovered(&self) -> bool {
-        self.campaign.triggers.contains("patient_tr2")
+        self.campaign.read().triggers.contains("patient_tr2")
     }
 
     pub(super) fn patient_waiting(&self) -> bool {
-        self.campaign.triggers.contains("patient_tr2=wait")
+        self.campaign.read().triggers.contains("patient_tr2=wait")
     }
 
     pub(crate) fn autodoc_repaired(&self) -> bool {
-        self.campaign.triggers.contains("quest/repairAutoDoc/1")
+        self.campaign
+            .read()
+            .triggers
+            .contains("quest/repairAutoDoc/1")
     }
 
     // NPC.setStatus changes the prompt and the timer together.
@@ -37,7 +40,7 @@ impl Journey {
             None
         } else if self.patient_waiting() {
             Some(7)
-        } else if self.campaign.triggers.contains("patient_tr1") {
+        } else if self.campaign.read().triggers.contains("patient_tr1") {
             let vaccine = catalog
                 .find(Kind::Item, "vaccine", 0)
                 .is_some_and(|id| bag.quantity(id) > 0);
@@ -55,12 +58,13 @@ impl Journey {
         bag: &Inventory,
         catalog: &Catalog,
     ) -> (String, Vec<(crate::catalog::Id, u32)>) {
+        let flags = &self.campaign.read().triggers;
         let mut missing = Vec::new();
         let line = match progress.rank("repair") {
-            _ if !self.campaign.triggers.contains("repairAutoDoc") => "start",
+            _ if !flags.contains("repairAutoDoc") => "start",
             0..=1 => "1",
             5.. => "5",
-            _ if !self.campaign.triggers.contains(&format!("{actor}_parts")) => "2",
+            _ if !flags.contains(&format!("{actor}_parts")) => "2",
             _ => {
                 for (name, required) in parts {
                     let id = catalog
@@ -95,19 +99,18 @@ fn patient_waits_for_restock_without_requesting_a_second_dose() {
     };
     progress.skills.insert("medic".into(), 14);
     assert_eq!(line(&journey, &progress, &bag), "clinic/patient/3");
-    journey.campaign.triggers.insert("patient_tr1".into());
+    journey.set_trigger("patient_tr1", "1");
     progress.skills.clear();
     assert_eq!(line(&journey, &progress, &bag), "clinic/patient/8");
     bag.add_stack(catalog.find(Kind::Item, "vaccine", 0).unwrap(), 2);
     assert_eq!(line(&journey, &progress, &bag), "clinic/patient/5");
-    journey.campaign.triggers.insert("patient_tr2=wait".into());
+    journey.set_trigger("patient_tr2", "wait");
     assert_eq!(line(&journey, &progress, &bag), "clinic/patient/7");
     assert_eq!(
         journey.clinic_work("patient"),
         Some(("gui/see", 30. / REFERENCE_HZ))
     );
-    journey.campaign.triggers.remove("patient_tr2=wait");
-    journey.campaign.triggers.insert("patient_tr2".into());
+    journey.set_trigger("patient_tr2", "1");
     assert!(journey.clinic_work("patient").is_none());
     assert_eq!(line(&journey, &progress, &bag), "npc/patient/dialPatient9");
 }
@@ -130,13 +133,13 @@ fn autodoc_checks_parts_after_diagnosis_and_leaves_payment_to_the_script() {
         Some(("gui/repair", 45. / REFERENCE_HZ))
     );
     assert_eq!(repair(&journey, 20, &bag).0, "clinic/autodoc/start");
-    journey.campaign.triggers.insert("repairAutoDoc".into());
+    journey.set_trigger("repairAutoDoc", "1");
     assert_eq!(
         repair(&journey, 20, &bag),
         ("clinic/autodoc/5".into(), vec![])
     );
     assert_eq!(repair(&journey, 5, &bag).0, "clinic/autodoc/2");
-    journey.campaign.triggers.insert("autodoc_parts".into());
+    journey.set_trigger("autodoc_parts", "1");
     let glue = catalog.find(Kind::Item, "glue", 0).unwrap();
     for (name, n) in parts {
         bag.add_stack(catalog.find(Kind::Item, name, 0).unwrap(), *n);
@@ -151,9 +154,6 @@ fn autodoc_checks_parts_after_diagnosis_and_leaves_payment_to_the_script() {
         repair(&journey, 5, &bag),
         ("clinic/autodoc/4".into(), vec![])
     );
-    journey
-        .campaign
-        .triggers
-        .insert("quest/repairAutoDoc/1".into());
+    journey.set_trigger("quest/repairAutoDoc/1", "1");
     assert!(journey.clinic_work("adoc").is_none());
 }

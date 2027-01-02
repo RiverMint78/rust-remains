@@ -114,7 +114,8 @@ impl Brain {
         } else {
             self.following()
                 .filter(|route| {
-                    route.follows_player() && field.room.line_open(observer.eye, route.exit)
+                    self.pursuing_player().is_some()
+                        && field.room.line_open(observer.eye, route.exit)
                 })
                 .map(|route| {
                     self.target = route.exit;

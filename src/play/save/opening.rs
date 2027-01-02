@@ -98,12 +98,15 @@ impl Default for Campaign {
 }
 
 impl Campaign {
-    #[cfg(feature = "coop")]
-    pub(super) fn allow_coop(&self) -> Result<(), &'static str> {
-        if self.rules.hardcore.is_some() {
+    /// Single-life characters keep a dedicated local slot, even on file import.
+    pub(super) fn entry_slot(&self, shared: bool) -> Result<Option<usize>, &'static str> {
+        if shared && self.rules.hardcore.is_some() {
             return Err("single-life campaigns cannot join multiplayer");
         }
-        Ok(())
+        if self.dead {
+            return Err("ended single-life campaign");
+        }
+        Ok(self.rules.hardcore.map(usize::from))
     }
 
     pub(super) fn snapshot(stats: &Vitals) -> Self {
@@ -247,15 +250,25 @@ fn fixed_entrance_checkpoints_offer_return_after_activation() {
             .unwrap();
         assert!(point.checkpoint_destination(&journey).is_none());
         point.opened = true;
-        journey.checkpoint = Some((journey.scene.at, point.checkpoint_feet()));
-        assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
+        journey.land.checkpoint = Some((journey.scene.at, point.checkpoint_feet()));
+        assert_eq!(
+            point.checkpoint_destination(&journey).as_deref(),
+            Some(Journey::HOME)
+        );
 
         // A regular save point gains the same return action as soon as the map clears.
         point.teleporter = false;
         assert!(!point.offers_action(&journey));
-        journey.campaign.triggers.insert(format!("passed_{id}"));
-        assert_eq!(point.checkpoint_destination(&journey), Some(Journey::HOME));
-        journey.campaign.triggers.insert("noreturn".into());
+        journey
+            .campaign
+            .write()
+            .triggers
+            .insert(format!("passed_{id}"));
+        assert_eq!(
+            point.checkpoint_destination(&journey).as_deref(),
+            Some(Journey::HOME)
+        );
+        journey.campaign.write().triggers.insert("noreturn".into());
         assert!(!point.offers_action(&journey));
     }
 }
@@ -271,7 +284,11 @@ impl SaveData<'_> {
             .for_campaign(campaign.difficulty);
         let (mut journey, room) = Journey::enter(region, None)?;
         if skip {
-            journey.campaign.triggers.insert("dial_dialCalam2".into());
+            journey
+                .campaign
+                .write()
+                .triggers
+                .insert("dial_dialCalam2".into());
         }
         let (player, down) = arrival(&journey, &room, false)?;
         let mut stats = Vitals::new(self.data.physiology);
@@ -304,44 +321,23 @@ impl Session<'_, '_> {
         commands: &mut Commands,
         storage: &mut Storage,
         setup: NewGame,
-        multiplayer: bool,
     ) -> Result<Option<usize>, String> {
+        let multiplayer = self.party.is_some();
         let skip = multiplayer || setup.options[0];
         let campaign = setup.campaign()?;
-        #[cfg(feature = "coop")]
-        if multiplayer {
-            campaign.allow_coop()?;
-        }
-        let slot = campaign.rules.hardcore.map(usize::from);
+        let slot = campaign.entry_slot(multiplayer)?;
         if let Some(i) = slot
             && platform::exists(&storage.path(i)).map_err(|e| e.to_string())?
         {
             return Err("single-life slot no longer empty".into());
         }
-        let Prepared {
-            journey,
-            room,
-            vision,
-            drops,
-            player,
-            down,
-            bag,
-            stats,
-        } = self.resources().start(campaign, skip)?;
+        let ready = self.resources().start(campaign, skip)?;
         let story = if skip {
-            StoryState::arrived(true, &room.region, down, None)
+            StoryState::arrived(true, &ready.room.region, ready.down, None)
         } else {
             StoryState::tutorial()
         };
-
-        storage.region.clone_from(&room.region);
-        storage.checkpoint = None;
-        storage.started = self.real.elapsed();
-        storage.played = 0;
-        storage.last_auto = self.fixed.elapsed();
-        storage.last_auto_error = None;
-        let destination = self.reset_actor(commands, &room, player, bag, stats);
-        self.install_world(commands, destination, (journey, room, vision, drops), story);
+        self.install_campaign(commands, storage, ready, story, 0);
         Ok(slot)
     }
 
@@ -353,7 +349,7 @@ impl Session<'_, '_> {
         request: Start,
     ) -> Result<(), String> {
         let slot = match request {
-            Start::New(setup) => self.new_game(commands, storage, setup, self.multiplayer())?,
+            Start::New(setup) => self.new_game(commands, storage, setup)?,
             Start::Load(source) => {
                 let (path, slot) = match source {
                     SaveTarget::Slot(i) if i <= 10 => (storage.path(i), Some(i)),
@@ -363,9 +359,7 @@ impl Session<'_, '_> {
                 let save = storage
                     .read(&path, slot, self.resources())
                     .map_err(|e| e.to_string())?;
-                let slot = save.campaign.rules.hardcore.map(usize::from);
-                self.restore(commands, storage, save)?;
-                slot
+                self.restore(commands, storage, save)?
             }
         };
         if let Some(browser) = &mut menu.saves {
@@ -406,7 +400,7 @@ impl Session<'_, '_> {
             return true;
         }
         let stats = &self.actor.2;
-        if !self.multiplayer()
+        if self.party.is_none()
             && let Some(slot) = stats.progress.rules.hardcore.filter(|_| stats.health <= 0.)
         {
             // UnitPlayer.die saves a memorial in the only permitted slot.
@@ -468,7 +462,7 @@ fn return_to_title_pauses_the_session_and_discards_pending_saves() {
     world.init_resource::<Messages<Cue>>();
     world.init_resource::<Messages<LevelUp>>();
     world.init_resource::<Messages<StoryRequest>>();
-    world.insert_resource(Atlas(default(), default()));
+    world.init_resource::<Atlas>();
     let profile = std::env::temp_dir().join(format!("remains-title-{}", std::process::id()));
     world.insert_resource(Storage::new(profile, default()));
     let mut menu = Menu::default();

@@ -32,7 +32,7 @@ pub(super) fn update(
         Some(t) => t.pending.is_some() && t.page != Page::Prologue,
         None => {
             menu.saves.as_ref().is_some_and(|s| s.loading())
-                || (journey.travel.is_some() && story.departed())
+                || (journey.land.travel.is_some() && story.departed())
         }
     };
     let arriving = {

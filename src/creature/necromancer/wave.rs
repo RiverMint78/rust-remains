@@ -96,7 +96,7 @@ pub(in crate::creature) fn resolve(
                 commands.entity(entity).despawn();
                 slot
             });
-            let mut obj = journey.region.encounters[kind].clone();
+            let mut obj = journey.land.region.encounters[kind].clone();
             obj.summoned = true;
             obj.contents.clear();
             let resident = obj.actor.as_mut().expect("summon prototype");
@@ -153,7 +153,7 @@ fn summoning_reuses_defeated_children_without_replacing_the_scripted_boss() {
     let jumper_hp = region.encounters["zombie9"].hp * 0.65;
     let mut world = World::new();
     world.init_resource::<Journey>();
-    world.resource_mut::<Journey>().region = region;
+    world.resource_mut::<Journey>().land.region = region;
     world.insert_resource(room);
     world.init_resource::<Messages<Conjuration>>();
     world.init_resource::<Messages<view::StatusParticle>>();

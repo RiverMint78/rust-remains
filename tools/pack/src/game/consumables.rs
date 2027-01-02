@@ -2,7 +2,7 @@
 use super::{Result, pip::read_curves, read};
 use rust_remains::{
     catalog::Kind,
-    pip_data::{Consumable, CraftStation, EffectPulse, PipData, TimedEffect, UseKind},
+    pip_data::{Consumable, CraftStation, EffectPulse, PipTable, TimedEffect, UseKind},
 };
 use std::path::Path;
 
@@ -23,7 +23,7 @@ struct Timer {
     detoxifiable: u8,
 }
 
-pub(super) fn compile(data: &Path, pip: &mut PipData) -> Result<()> {
+pub(super) fn compile(data: &Path, pip: &mut PipTable) -> Result<()> {
     for timer in read::<Timer>(&data.join("timed_effects.csv"))? {
         let id = timer.effect;
         let mut thresholds = Vec::new();

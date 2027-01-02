@@ -56,7 +56,7 @@ impl Plugin for BodyPhysics {
 }
 
 /// An actor controlled by a second input stream. Physics still sees every body.
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub struct RemotePlayer;
 
 /// Local presentation, menus and campaign management follow one seat.
@@ -150,6 +150,7 @@ fn gameplay_schedules_initialize_without_access_conflicts() {
         play::sats::SatsView,
         creature::CreaturePlugin,
         story::StoryPlugin,
+        story::StoryView,
         checkpoint::CheckpointPlugin,
         hud::HudPlugin,
         pip::PipPlugin { watch_focus: false },

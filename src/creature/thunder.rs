@@ -201,20 +201,20 @@ impl Carrier {
             .iter()
             .min_by_key(|actor| {
                 (
-                    actor.vitals.health <= 0.,
+                    !actor.vitals.active(),
                     actor.player.feet.distance_squared(center).to_bits(),
                     *actor.id,
                 )
             })
             .unwrap();
         hull.brain.quarry = *nearest.id;
-        hull.brain.tracking = alive && nearest.vitals.health > 0.;
+        hull.brain.tracking = alive && nearest.vitals.active();
         let target = (*nearest.id, player_target(room, &nearest.player));
         if pulse {
             hull.brain.emission = hull.brain.emission.wrapping_add(1);
             let hp = hull.health.0 / obj.full_health();
             let force = if obj.triggered {
-                for actor in players.iter_mut().filter(|p| p.vitals.health > 0.) {
+                for actor in players.iter_mut().filter(|p| p.vitals.active()) {
                     actor.player.facing = if actor.player.velocity.x > 0. { 1 } else { -1 };
                 }
                 5.
@@ -223,7 +223,7 @@ impl Carrier {
                 let strong = self.pull < 120;
                 #[cfg(feature = "client")]
                 if strong && self.pull.is_multiple_of(3) {
-                    for player in players.iter().filter(|p| p.vitals.health > 0.) {
+                    for player in players.iter().filter(|p| p.vitals.active()) {
                         commands.write_message(view::StatusParticle {
                             source: hull.entity,
                             position: player.player.feet + Vec2::Y * (40. / TILE),
@@ -246,7 +246,7 @@ impl Carrier {
             } else {
                 0.
             };
-            for actor in players.iter_mut().filter(|p| p.vitals.health > 0.) {
+            for actor in players.iter_mut().filter(|p| p.vitals.active()) {
                 let player = &mut *actor.player;
                 player.velocity += (center - player.feet).normalize_or_zero() * (force * SPEED);
             }
@@ -266,8 +266,8 @@ impl Carrier {
     }
 }
 
-#[derive(Component)]
-pub(super) struct Gun {
+#[derive(Component, Clone)]
+pub(crate) struct Gun {
     socket: &'static Socket,
     wait: u8,
     pub(super) barrel: Barrel,

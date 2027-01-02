@@ -1,53 +1,10 @@
 //! PipPageStat. Keep pending clicks out of the character and of save snapshots.
 mod medical;
-pub(super) use medical::Remedy;
 
 use super::*;
 use crate::pip_data::ArmorSpec;
 use crate::play::health::Protection;
 use crate::progression::{GrowthData, Operation, Progress, Step};
-
-#[cfg(feature = "coop")]
-pub fn spend_points(world: &mut World, actor: Entity, pending: BTreeMap<String, u16>) -> bool {
-    world
-        .run_system_cached_with(invest, (actor, pending))
-        .unwrap()
-}
-
-#[cfg(feature = "coop")]
-fn invest(
-    In((actor, pending)): In<(Entity, BTreeMap<String, u16>)>,
-    mut players: Query<(&PlayerId, &Inventory, &mut Vitals, &mut Focus)>,
-    data: Res<PipData>,
-    story: Res<StoryState>,
-    mut sound: MessageWriter<Cue>,
-) -> bool {
-    let Ok((&owner, bag, mut stats, mut focus)) = players.get_mut(actor) else {
-        return false;
-    };
-    can_manage(owner, bag, &stats, &story)
-        && stats.invest_points(&data, &pending, &mut focus, &mut sound)
-}
-
-impl Vitals {
-    pub(super) fn invest_points(
-        &mut self,
-        data: &PipData,
-        pending: &BTreeMap<String, u16>,
-        focus: &mut Focus,
-        sound: &mut MessageWriter<Cue>,
-    ) -> bool {
-        if pending.is_empty() {
-            return false;
-        }
-        let Some(learned) = self.progress.spend(&data.progression, pending) else {
-            return false;
-        };
-        focus.report_growth(learned, sound);
-        self.recalculate(data);
-        true
-    }
-}
 
 pub(super) struct Factors {
     pub style: u8,
@@ -246,7 +203,13 @@ impl Status {
             c.pip("diff"),
             c.text(&format!("gui/dif{}", v.difficulty)).into(),
         );
-        let reputation = c.journey.campaign.objectives.reputation;
+        let (reputation, canterlot_unlocked) = {
+            let campaign = c.journey.campaign.read();
+            (
+                campaign.objectives.reputation,
+                campaign.triggers.contains("story_canter"),
+            )
+        };
         let label = match reputation {
             70.. => "reputmax",
             50.. => "reput4",
@@ -281,9 +244,7 @@ impl Status {
         let gear = Protection::equipped(bag, &c.catalog, &c.data);
         let mut sources = stat_sources(&c.data, v, &gear, targets);
         for item in &c.data.progression.parameters {
-            if (item.show == 3 && !c.journey.campaign.triggers.contains("story_canter"))
-                || (item.show == 2 && !armored)
-            {
+            if (item.show == 3 && !canterlot_unlocked) || (item.show == 2 && !armored) {
                 continue;
             }
             let label = c.pip(&item.id);

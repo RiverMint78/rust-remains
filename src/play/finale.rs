@@ -125,7 +125,7 @@ pub(super) fn artillery(
         }
         return;
     };
-    if journey.campaign.triggers.contains(flag) {
+    if journey.campaign.read().triggers.contains(flag) {
         return;
     }
     let clock = remaining.get_or_insert(200.);

@@ -117,17 +117,19 @@ pub(super) fn fixture(
         }
     }
     let (mut journey, room) = Journey::enter_with_triggers(baseline()?, None, &flags)?;
-    journey.campaign.triggers.extend(flags);
-    journey.campaign.objectives.reputation = reputation;
-    journey.campaign.triggers.insert("dial_dialCalam2".into());
-    journey.campaign.triggers.insert("firstroom".into());
-    journey.loot_level = travel::loot_level(level, &journey.campaign.triggers);
-    for destination in &data.destinations {
-        if atlas.includes(&destination.id) {
-            journey
-                .campaign
-                .triggers
-                .insert(format!("openland_{}", destination.id));
+    {
+        let mut campaign = journey.campaign.write();
+        campaign.triggers.extend(flags);
+        campaign.objectives.reputation = reputation;
+        campaign.triggers.insert("dial_dialCalam2".into());
+        campaign.triggers.insert("firstroom".into());
+        journey.land.loot_level = travel::loot_level(level, &campaign.triggers);
+        for destination in &data.destinations {
+            if atlas.includes(&destination.id) {
+                campaign
+                    .triggers
+                    .insert(format!("openland_{}", destination.id));
+            }
         }
     }
     let (actor, _) = arrival(&journey, &room, false)?;
@@ -156,24 +158,26 @@ pub(super) fn fixture(
     }
     stats.recalculate(data);
     let bag = supplies(catalog, data, &game.decode("story")?)?;
+    let world = JourneySave::snapshot_on_entry(&baseline()?, &journey, &room, &sight)?;
+    let campaign = std::mem::take(&mut *journey.campaign.write());
     Ok(Save {
         timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
         played: 0,
         hud: true,
         character: Character::snapshot(&stats),
         inventory: bag.snapshot(catalog),
-        world: JourneySave::snapshot_on_entry(&baseline()?, &journey, &room, &sight)?,
+        world,
         campaign: Campaign::snapshot(&stats),
         growth: default(),
         memory: Memory {
             routes: Routes {
-                runs: journey.campaign.runs,
+                runs: campaign.runs,
                 stages: default(),
-                base: journey.campaign.base,
-                expedition: journey.campaign.expedition,
+                base: campaign.base,
+                expedition: campaign.expedition,
             },
 
-            objectives: journey.campaign.objectives,
+            objectives: campaign.objectives,
             ..default()
         },
     })
@@ -207,10 +211,11 @@ pub fn write_debug_save(
         .filter(|obj| obj.kind == crate::room::Kind::Trial)
     {
         let at = hub
+            .land
             .region
             .trial_destination(hub.scene.at, &door.label)
             .ok_or("unlinked trial door")?;
-        let room = &hub.region.rooms[&at];
+        let room = &hub.land.region.rooms[&at];
         if !data.loot_pools.contains_key(room.loot_region()) {
             return Err(format!("missing loot region for {}", door.label).into());
         }
@@ -225,7 +230,7 @@ pub fn write_debug_save(
         }
         count += 1;
     }
-    if count == 0 || count != hub.region.trial_origins.len() {
+    if count == 0 || count != hub.land.region.trial_origins.len() {
         return Err("incomplete trial hub".into());
     }
     println!("debug_quests: {count} trial doors");
@@ -405,7 +410,7 @@ fn debug_save_restores_without_completing_quests() {
     let (mut journey, mut room, ..) = save.world.restore(camp, catalog, data).unwrap();
     assert!(room.base);
     assert_eq!(
-        journey.region.scaled_level,
+        journey.land.region.scaled_level,
         Some(crate::progression::land_difficulty(stats.progress.level))
     );
     for land in data
@@ -416,6 +421,7 @@ fn debug_save_restores_without_completing_quests() {
         assert!(
             journey
                 .campaign
+                .read()
                 .triggers
                 .contains(&format!("openland_{}", land.id))
         );
@@ -423,6 +429,7 @@ fn debug_save_restores_without_completing_quests() {
     assert!(
         !journey
             .campaign
+            .read()
             .triggers
             .iter()
             .any(|id| id.starts_with("prob_"))
@@ -435,21 +442,21 @@ fn debug_save_restores_without_completing_quests() {
         ("fin=2", [Available, Finale, Available]),
         ("fin=3", [Finale, Finale, Available]),
     ] {
-        journey.campaign.triggers.insert(flag.into());
+        journey.campaign.write().triggers.insert(flag.into());
         let destinations = ["covert", "art", "stable_pi"];
         assert_eq!(
             destinations.map(|land| atlas.map_travel(land, Journey::HOME, &journey, data)),
             expected,
             "{flag}"
         );
-        journey.campaign.triggers.remove(flag);
+        journey.campaign.write().triggers.remove(flag);
     }
     assert_eq!(atlas.map_travel("art", "grave", &journey, data), Finale);
     assert_eq!(atlas.map_travel("art", "art", &journey, data), Unavailable);
 
     // The lobby is unmodified. Only the player rules grant entry.
     let ordinary = Vitals::new(data.physiology);
-    let lobby = *journey.region.trial_origins.values().next().unwrap();
+    let lobby = *journey.land.region.trial_origins.values().next().unwrap();
     let mut floor = journey.take_floor();
     journey.arrive_at(lobby, &mut room, &mut floor).unwrap();
     let mut targets = std::collections::BTreeSet::new();
@@ -478,11 +485,12 @@ fn debug_save_restores_without_completing_quests() {
             door.label
         );
         assert_eq!(
-            journey.region.rooms[&to].trial.as_ref().unwrap().id,
+            journey.land.region.rooms[&to].trial.as_ref().unwrap().id,
             door.label
         );
     }
     let expected = journey
+        .land
         .region
         .trial_origins
         .iter()

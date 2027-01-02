@@ -246,7 +246,7 @@ pub(crate) fn divide(
         return;
     }
     for slot in 0..2 {
-        let mut child = journey.region.encounters[kind].clone();
+        let mut child = journey.land.region.encounters[kind].clone();
         let center = room.resident_center(feet + Vec2::Y * child.size[1] * 0.5, child.size.into());
         child.code = format!("{prefix}{slot}");
         child.summoned = true;
@@ -358,7 +358,7 @@ pub(super) fn hatch(
                     &mut room,
                     &mut journey,
                     &mut commands,
-                    &mut rolls.0,
+                    &mut rolls.rng(),
                     call,
                 );
                 continue;
@@ -469,11 +469,11 @@ pub(super) fn hatch(
                     .iter()
                     .find_map(|o| o.reinforcement.as_ref().map(|g| g.enemy))
                     .unwrap_or_default();
-                crate::room::population::drone(enemy, &mut rolls.0)
+                crate::room::population::drone(enemy, &mut rolls.rng())
             } else {
                 choices[fastrand::usize(..choices.len())]
             };
-            let mut child = journey.region.encounters[kind].clone();
+            let mut child = journey.land.region.encounters[kind].clone();
             if matches!(request, Hatch::Deploy(..)) {
                 child.inherit_deployment(&room.objects[source]);
             }

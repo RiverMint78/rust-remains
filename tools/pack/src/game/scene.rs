@@ -1,6 +1,6 @@
 //! Assemble authored regions and procedural room libraries from verified tables.
 use super::{PickupSizes, Result, Writer, read};
-use rust_remains::{catalog::Kind as GoodKind, pip_data::PipData, room::*};
+use rust_remains::{catalog::Kind as GoodKind, pip_data::PipTable, room::*};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -193,7 +193,7 @@ fn compile_objects(
     rows: i32,
     sizes: &HashMap<String, Size>,
     pickups: &PickupSizes,
-    pip: &PipData,
+    pip: &PipTable,
 ) -> Result<Vec<Object>> {
     let mut objects = Vec::with_capacity(specs.len());
     for p in specs {
@@ -551,7 +551,7 @@ fn assign_loot(
     objects: &mut [Object],
     path: &Path,
     pickups: &PickupSizes,
-    pip: &PipData,
+    pip: &PipTable,
 ) -> Result<()> {
     for l in read::<Loot>(path)? {
         let owner = objects
@@ -714,7 +714,7 @@ fn phoenix_clear(room: &Room, support: &Object, row: f32) -> bool {
 fn room(
     data: &Path,
     pickups: &PickupSizes,
-    pip: &PipData,
+    pip: &PipTable,
     sizes: &HashMap<String, Size>,
     wild_phoenixes: bool,
 ) -> Result<(Room, TrialActions, Vec<usize>)> {
@@ -1023,7 +1023,7 @@ fn challenge_cell(region: &mut Region, id: &str) -> Result<RoomKey> {
 
 // A dropped item can outlive its source or cross into another room.
 // Register its sound once, without making it discardable in the PipBuck.
-fn register_drops(pip: &mut PipData, objects: &[Object]) -> Result<()> {
+fn register_drops(pip: &mut PipTable, objects: &[Object]) -> Result<()> {
     for obj in objects {
         let gear = obj
             .actor
@@ -1056,7 +1056,7 @@ fn register_drops(pip: &mut PipData, objects: &[Object]) -> Result<()> {
 /// A completed trial leaves the draw pool. Protect only a merchant's
 /// one-off delivery with a single authored source, never its entire chest.
 fn mark_trial_deliveries(
-    pip: &PipData,
+    pip: &PipTable,
     regions: &BTreeMap<String, Region>,
     libraries: &mut BTreeMap<String, expedition::Library>,
 ) -> Result<()> {
@@ -1106,7 +1106,7 @@ pub(super) fn compile(
     data: &Path,
     art: &Path,
     pickups: &PickupSizes,
-    pip: &mut PipData,
+    pip: &mut PipTable,
     game: &mut Writer,
 ) -> Result<()> {
     let [track]: [String; 1] = read(&data.join("music.csv"))?
@@ -1121,7 +1121,7 @@ pub(super) fn compile(
     let mut regions = std::collections::BTreeMap::<String, Region>::new();
     let mut encounters = std::collections::BTreeMap::new();
     let mut sizes = HashMap::new();
-    let mut masks = picking::Silhouettes::default();
+    let mut masks = picking::PickingTable::default();
     for mut s in read::<Size>(&art.join("room/sizes.csv"))? {
         let closed = art.join(format!("room/{}-closed.png", s.id));
         if closed.is_file() {

@@ -9,6 +9,8 @@ use crate::{
 use std::collections::VecDeque;
 
 mod input;
+#[cfg(feature = "coop")]
+pub(super) use input::live::streamed;
 #[cfg(feature = "client")]
 mod view;
 #[cfg(feature = "client")]
@@ -113,7 +115,7 @@ impl SatsSpec {
 // its standing sprite anchor even though its hittable center has moved.
 type Subject<'a> = (&'a Prop, (&'a Position, Option<&'a LowProfile>), &'a Health);
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub struct Sats {
     available: f32,
     gear: Option<Id>,
@@ -141,22 +143,6 @@ impl Default for Sats {
 }
 
 impl Sats {
-    #[cfg(any(all(feature = "client", feature = "coop"), test))]
-    pub(super) fn rebind(&mut self, target: impl Fn(Entity) -> Option<Entity>) {
-        // None means an intentional point shot. A lost lock must be refunded
-        // unless the shot is already in progress.
-        let remap = |old| target(old).unwrap_or(Entity::PLACEHOLDER);
-        for order in &mut self.orders {
-            order.target = order.target.map(remap);
-        }
-        if self.planning {
-            for item in &mut self.screen.candidates {
-                item.entity = remap(item.entity);
-            }
-            self.revision = self.revision.wrapping_add(1);
-        }
-    }
-
     pub(super) fn full(stats: &Vitals) -> Self {
         Self {
             available: stats.bonuses.value("maxOd", SATS_MAX_OD),
@@ -403,17 +389,6 @@ fn permitted(room: &Room, stats: &Vitals) -> bool {
     !room.base && !stats.alicorn
 }
 
-#[cfg(feature = "coop")]
-pub(super) fn install(app: &mut App) {
-    app.add_systems(
-        FixedUpdate,
-        input::streamed
-            .in_set(ApplyControls)
-            .after(crate::input::ReadButtons)
-            .before(health::compulsion),
-    );
-}
-
 pub(super) fn step(
     mut players: Query<(&Inventory, &Vitals, &mut Sats)>,
     (time, data, catalog): (Res<Time<Fixed>>, Res<PipData>, Res<Catalog>),
@@ -438,7 +413,7 @@ pub(super) fn step(
             sats.clear();
             sats.gear = equipped;
         }
-        if stats.health <= 0. || stats.pip_off() {
+        if !stats.active() || stats.pip_off() {
             sats.clear();
         } else if let Some(first) = sats.orders.front()
             && !(first.melee && first.started)

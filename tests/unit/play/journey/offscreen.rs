@@ -25,9 +25,11 @@ fn resident_gas_and_acid_keep_their_source_and_only_acid_residue_requires_ground
         let shooter = crate::creature::Offender::Resident(7, 12);
         effects.resident_attacker = Some(shooter);
         let mut journey = Journey::default();
-        journey.rooms.entry(key).or_default();
-        journey.resident_explosion(key, at, spec, spec.splash, faction, effects);
-        let after = &journey.rooms[&key].after;
+        journey.land.rooms.entry(key).or_default();
+        journey
+            .land
+            .resident_explosion(key, at, spec, spec.splash, faction, effects);
+        let after = &journey.land.rooms[&key].after;
         let ([onset], [tail]) = (after.next.as_slice(), after.tails.as_slice()) else {
             panic!("expected one onset and one pulse train for {model}");
         };
@@ -68,8 +70,8 @@ fn the_first_piercing_hit_in_an_unvisited_room_wears_turret_armor_once() {
     room.objects.push(gun);
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
-    journey.region.rooms.insert(key, room);
-    journey.accept_round(key);
+    journey.land.region.rooms.insert(key, room);
+    journey.land.accept_round(key);
     let round = crate::creature::ResidentRound {
         wound: None,
         damage: 100.,
@@ -86,14 +88,14 @@ fn the_first_piercing_hit_in_an_unvisited_room_wears_turret_armor_once() {
         catalog: world.resource(),
         actors,
     };
-    let left = journey.resident_impact(key, 0, round, Some(pen));
+    let left = journey.land.resident_impact(key, 0, round, Some(pen));
     assert_eq!(left, round.damage - front.armor);
     world.insert_resource(journey);
     test_schedule(&mut world).run(&mut world);
     let journey = world.resource::<Journey>();
-    let gun = &journey.region.rooms[&key].objects[0];
+    let gun = &journey.land.region.rooms[&key].objects[0];
     let spec = &world.resource::<CreatureData>().turrets[&gun.id];
-    let mount = &journey.rooms[&key].turrets[&0].mount;
+    let mount = &journey.land.rooms[&key].turrets[&0].mount;
     assert_eq!(mount.armor_health(spec), armor);
     assert_eq!(gun.hp, hp - front.amount);
 }
@@ -119,8 +121,8 @@ fn a_scheduled_beam_rearms_on_exit_and_alerts_only_powered_mounts() {
     ally.center = [3.5, 1. + 25. / TILE];
     room.objects.push(ally);
     let mut journey = Journey::default();
-    journey.region.rooms.insert(key, room);
-    journey.wake_room(key);
+    journey.land.region.rooms.insert(key, room);
+    journey.land.wake_room(key);
     world.insert_resource(journey);
     let mut schedule = test_schedule(&mut world);
     let sample = (crate::SIMULATION_HZ as f32 * 5. / REFERENCE_HZ).ceil() as usize;
@@ -129,22 +131,22 @@ fn a_scheduled_beam_rearms_on_exit_and_alerts_only_powered_mounts() {
     }
     let state = |world: &World| {
         let journey = world.resource::<Journey>();
-        let objects = &journey.region.rooms[&key].objects;
-        let guns = &journey.rooms[&key].turrets;
+        let objects = &journey.land.region.rooms[&key].objects;
+        let guns = &journey.land.rooms[&key].turrets;
         let hidden = |i: usize| guns[&i].mount.retracted(&objects[i]);
         (objects[0].interactive, hidden(1), hidden(2))
     };
     assert_eq!(state(&world), (true, true, true));
-    world.resource_mut::<Journey>().schedule.sleep(key);
+    world.resource_mut::<Journey>().land.schedule.sleep(key);
     for _ in 0..sample {
         schedule.run(&mut world);
     }
     assert_eq!(state(&world), (true, true, true));
-    world.resource_mut::<Journey>().wake_room(key);
+    world.resource_mut::<Journey>().land.wake_room(key);
     schedule.run(&mut world);
     assert_eq!(state(&world), (false, false, true));
     let mut journey = world.resource_mut::<Journey>();
-    let cache = journey.rooms.get_mut(&key).unwrap();
+    let cache = journey.land.rooms.get_mut(&key).unwrap();
     cache.turrets.get_mut(&3).unwrap().position.0.x += 2.;
     for _ in 0..sample {
         schedule.run(&mut world);
@@ -183,14 +185,14 @@ fn scheduled_racks_pause_between_rounds_and_linked_charges_fire_once() {
         }
     }
     assert_eq!(targets.len(), 3);
-    journey.region.encounters = region.encounters;
-    journey.region.rooms.insert(key, room);
-    journey.wake_room(key).1.after.impacts = targets;
+    journey.land.region.encounters = region.encounters;
+    journey.land.region.rooms.insert(key, room);
+    journey.land.wake_room(key).1.after.impacts = targets;
     let mut schedule = arena_schedule(&mut world, journey);
     schedule.run(&mut world);
     let cache = |world: &World| {
         let journey = world.resource::<Journey>();
-        let obj = &journey.region.rooms[&key].objects;
+        let obj = &journey.land.region.rooms[&key].objects;
         let gun = obj.iter().find(|o| o.id == "damshot").unwrap();
         let remaining: usize = obj
             .iter()
@@ -199,16 +201,22 @@ fn scheduled_racks_pause_between_rounds_and_linked_charges_fire_once() {
             .sum();
         (gun.device.as_ref().unwrap().fired, remaining)
     };
-    assert_eq!(world.resource::<Journey>().rooms[&key].after.next.len(), 2);
+    assert_eq!(
+        world.resource::<Journey>().land.rooms[&key]
+            .after
+            .next
+            .len(),
+        2
+    );
     assert_eq!(cache(&world), (0, 6));
     schedule.run(&mut world);
     assert_eq!(cache(&world), (1, 4));
-    world.resource_mut::<Journey>().schedule.sleep(key);
+    world.resource_mut::<Journey>().land.schedule.sleep(key);
     for _ in 0..crate::SIMULATION_HZ {
         schedule.run(&mut world);
     }
     assert_eq!(cache(&world), (1, 4));
-    world.resource_mut::<Journey>().wake_room(key);
+    world.resource_mut::<Journey>().land.wake_room(key);
     schedule.run(&mut world);
     assert_eq!(cache(&world), (1, 4));
     for _ in 0..crate::SIMULATION_HZ * 2 {
@@ -216,8 +224,8 @@ fn scheduled_racks_pause_between_rounds_and_linked_charges_fire_once() {
     }
     assert_eq!(cache(&world), (6, 0));
     let journey = world.resource::<Journey>();
-    let room = &journey.region.rooms[&key];
-    assert!(journey.rooms[&key].motion.pending.iter().all(
+    let room = &journey.land.region.rooms[&key];
+    assert!(journey.land.rooms[&key].motion.pending.iter().all(
         |event| !matches!(event, Trigger::Destroy(i, _) if room.objects[*i].terrain.is_some())
     ));
     assert!(
@@ -254,12 +262,12 @@ fn suspended_devices_lose_their_ceiling_then_the_floor_beneath_them() {
         let mut old = ResidentsAtRest::default();
         old.creatures.insert(0, device);
         let mut journey = Journey::default();
-        journey.rooms.insert(key, old);
-        journey.region.rooms.insert(key, room);
-        journey.schedule.touch(key);
+        journey.land.rooms.insert(key, old);
+        journey.land.region.rooms.insert(key, room);
+        journey.land.schedule.touch(key);
         let mut schedule = arena_schedule(&mut world, journey);
         let height = |world: &World| {
-            world.resource::<Journey>().rooms[&key].creatures[&0]
+            world.resource::<Journey>().land.rooms[&key].creatures[&0]
                 .position
                 .0
                 .y
@@ -271,6 +279,7 @@ fn suspended_devices_lose_their_ceiling_then_the_floor_beneath_them() {
         for (support, landing) in [(ceiling, 2.), (floor, 1.)] {
             world
                 .resource_mut::<Journey>()
+                .land
                 .region
                 .rooms
                 .get_mut(&key)
@@ -282,7 +291,7 @@ fn suspended_devices_lose_their_ceiling_then_the_floor_beneath_them() {
             assert_eq!(height(&world), landing + half, "{id}");
         }
         assert!(
-            world.resource::<Journey>().rooms[&key].creatures[&0]
+            world.resource::<Journey>().land.rooms[&key].creatures[&0]
                 .resistance
                 .available_for_lift()
         );
@@ -307,7 +316,7 @@ fn missed_shot_brings_a_listener_to_the_exit_without_spotting_the_player() {
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
     journey.scene.at = [0; 3];
-    journey.region.rooms.insert(key, room);
+    journey.land.region.rooms.insert(key, room);
     let route = Pursuit::through([0; 3], vec2(7.99, 1.5));
     let mut schedule = arena_schedule(&mut world, journey);
     // Three and a half tiles away, between the easy and normal hearing ranges.
@@ -315,10 +324,10 @@ fn missed_shot_brings_a_listener_to_the_exit_without_spotting_the_player() {
     for (difficulty, audible) in [(1, false), (2, true)] {
         player.single_mut(&mut world).unwrap().difficulty = difficulty;
         let mut j = world.resource_mut::<Journey>();
-        j.wake_room(key).1.after.report_shot(route, noise);
+        j.land.wake_room(key).1.after.report_shot(route, noise);
         schedule.run(&mut world);
         let j = world.resource::<Journey>();
-        let cache = &j.rooms[&key];
+        let cache = &j.land.rooms[&key];
         assert!(cache.after.reports.is_empty());
         assert!(cache.creatures[&1].brain.following().is_none());
         let heard = &cache.creatures[&0];
@@ -356,7 +365,7 @@ fn guest_in_another_room_keeps_shot_ownership_and_requested_pit_loot() {
     main.resource_mut::<active::Rooms>().live.insert(key, other);
     let mut state = bevy::ecs::system::SystemState::<Effects>::new(&mut main);
     let fx = &mut state.get_mut(&mut main).unwrap();
-    let (at, shooter) = participant(&fx.players, fx.rooms.as_deref(), owner);
+    let (at, shooter) = fx.players.participant(owner);
     assert_eq!((at, shooter.actor.feet), (Some(key), Vec2::X));
     let route = Neighbour {
         key,
@@ -368,14 +377,13 @@ fn guest_in_another_room_keeps_shot_ownership_and_requested_pit_loot() {
     let mut drop = Drop::discarded(
         crate::room::LootSpec::test_item("potion_rat", [0.5; 2]),
         Vec2::ZERO,
-        &mut fx.rolls.0,
+        &mut fx.rolls.rng(),
     );
     drop.take(owner);
     let drop = drop.retire(false, false);
     let id = drop.item(&fx.catalog);
-    let (mut collector, recipient) = loot::recover_at(
-        &mut fx.players,
-        loot::Pit::Away(fx.rooms.as_deref_mut()),
+    let (mut collector, recipient) = fx.players.recover_at(
+        None,
         |id| drop.requested(id),
         (&mut fx.rolls, &fx.data, &fx.catalog),
     );
@@ -417,6 +425,7 @@ fn exposure_reaches_its_next_tick_across_a_live_to_scheduled_crossing() {
     let to = [-1, 0, 0];
     world
         .resource_mut::<Journey>()
+        .land
         .region
         .rooms
         .insert(to, room.clone());
@@ -445,7 +454,7 @@ fn exposure_reaches_its_next_tick_across_a_live_to_scheduled_crossing() {
         schedule.run(&mut world);
     }
     let journey = world.resource::<Journey>();
-    assert_eq!(journey.rooms[&to].creatures[&0].health.0, 70.);
+    assert_eq!(journey.land.rooms[&to].creatures[&0].health.0, 70.);
     assert!(!journey.in_battle());
 }
 
@@ -468,13 +477,13 @@ fn offscreen_slime_provokes_a_neutral_animal_on_the_first_acid_loss() {
     room.objects = vec![animal, slime];
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
-    journey.region.rooms.insert(key, room);
-    journey.wake_room(key);
+    journey.land.region.rooms.insert(key, room);
+    journey.land.wake_room(key);
     let mut schedule = arena_schedule(&mut world, journey);
     for _ in 0..crate::SIMULATION_HZ * 2 {
         schedule.run(&mut world);
         let journey = world.resource::<Journey>();
-        let animal = &journey.rooms[&key].creatures[&0];
+        let animal = &journey.land.rooms[&key].creatures[&0];
         assert!(!journey.in_battle() && !animal.brain.hostility.player(PlayerId::HOST));
         let injured = animal.health.0 < 100.;
         assert_eq!(animal.brain.hostility.hostile_to(source), injured);
@@ -511,29 +520,35 @@ fn a_remote_hit_provokes_witnesses_but_only_survivors_relay_the_attacker() {
     let key = [-1, 0, 0];
     let nearby = [-2, 0, 0];
     let mut journey = Journey::default();
-    journey.region.rooms.insert(key, room.clone());
+    journey.land.region.rooms.insert(key, room.clone());
     room.objects[0].hp = 500.;
     let actor = room.objects[0].actor.as_mut().unwrap();
     actor.spawn_hp = Some(500.);
     actor.alarm = "first_sighting".into();
-    journey.region.rooms.insert(nearby, room);
+    journey.land.region.rooms.insert(nearby, room);
     let mut hit = traps::explosion(vec2(3.5, 1.5), 1., 100., 0., Periodic::Discharge);
     hit.effects = HitEffects::plain();
     for at in [key, nearby] {
-        journey.wake_room(at).1.after.next.push(Blast::local(hit));
+        journey
+            .land
+            .wake_room(at)
+            .1
+            .after
+            .next
+            .push(Blast::local(hit));
     }
     let mut schedule = arena_schedule(&mut world, journey);
     for _ in 0..6 {
         schedule.run(&mut world);
     }
     let journey = world.resource::<Journey>();
-    let residents = &journey.rooms[&key].creatures;
+    let residents = &journey.land.rooms[&key].creatures;
     assert!(!residents.contains_key(&0));
     assert!(residents[&1].brain.hostility.player(PlayerId::HOST));
     assert!(!residents[&2].brain.hostility.player(PlayerId::HOST));
     assert!(!residents[&1].brain.tracks_player() && !journey.in_battle());
-    let survivors = &journey.rooms[&nearby].creatures;
-    assert!(journey.campaign.triggers.contains("first_sighting"));
+    let survivors = &journey.land.rooms[&nearby].creatures;
+    assert!(journey.campaign.read().triggers.contains("first_sighting"));
     assert!(survivors[&0].brain.hostility.player(PlayerId::HOST));
     assert!(survivors[&2].brain.hostility.player(PlayerId::HOST));
     assert!(!survivors[&2].brain.tracks_player());
@@ -573,10 +588,11 @@ fn scheduled_gunfire_is_audible_and_hits_only_the_local_target() {
     room.objects = vec![shooter, rat];
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
-    journey.region.rooms.insert(key, room);
+    journey.land.region.rooms.insert(key, room);
     let mut fade = Emergence::default();
     fade.finished(0.5);
     journey
+        .land
         .rooms
         .entry(key)
         .or_default()
@@ -588,22 +604,30 @@ fn scheduled_gunfire_is_audible_and_hits_only_the_local_target() {
     for _ in 0..crate::SIMULATION_HZ {
         world.run_schedule(FixedPostUpdate);
     }
-    world.resource_mut::<Journey>().wake_room(key);
+    world.resource_mut::<Journey>().land.wake_room(key);
     for _ in 1..crate::SIMULATION_HZ / 2 {
         world.run_schedule(FixedPostUpdate);
     }
-    assert!(!world.resource::<Journey>().rooms[&key].arrivals.is_empty());
+    assert!(
+        !world.resource::<Journey>().land.rooms[&key]
+            .arrivals
+            .is_empty()
+    );
     assert!(world.resource::<Messages<SpatialCue>>().is_empty());
     world.run_schedule(FixedPostUpdate);
-    assert!(world.resource::<Journey>().rooms[&key].arrivals.is_empty());
+    assert!(
+        world.resource::<Journey>().land.rooms[&key]
+            .arrivals
+            .is_empty()
+    );
     for _ in 0..crate::SIMULATION_HZ * 8 {
         world.run_schedule(FixedPostUpdate);
-        if world.resource::<Journey>().region.rooms[&key].objects[1].hp == 0. {
+        if world.resource::<Journey>().land.region.rooms[&key].objects[1].hp == 0. {
             break;
         }
     }
     let journey = world.resource::<Journey>();
-    assert_eq!(journey.region.rooms[&key].objects[1].hp, 0.);
+    assert_eq!(journey.land.region.rooms[&key].objects[1].hp, 0.);
     assert!(!journey.in_battle());
     assert_eq!(world.get::<Vitals>(avatar).unwrap().health, hp);
     assert!(
@@ -658,19 +682,19 @@ fn broken_security_fires_once_in_the_room_of_the_breach() {
     room.set_door(0, false);
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
-    journey.region.encounters = crate::content::LIBRARIES["random_plant"].encounters.clone();
-    journey.region.rooms.insert(key, room);
-    let (_, cache) = journey.wake_room(key);
+    journey.land.region.encounters = crate::content::LIBRARIES["random_plant"].encounters.clone();
+    journey.land.region.rooms.insert(key, room);
+    let (_, cache) = journey.land.wake_room(key);
     let mut blast = traps::explosion(vec2(5.5, 2.), 1., 0., 100., Periodic::Discharge);
     blast.attached = Some(1);
     cache.after.next.push(Blast::local(blast));
     // The last shots have hit the door when the room's lease expires.
     // A queued blast in the same room has not yet hit the safe.
     for _ in 0..20 * crate::SIMULATION_HZ {
-        journey.schedule.begin(journey.scene.at);
+        journey.land.schedule.begin(journey.scene.at);
     }
     for y in 1..=2 {
-        journey.resident_wall(
+        journey.land.resident_wall(
             key,
             crate::breakable::WallHit {
                 cell: ivec2(2, y),
@@ -687,31 +711,31 @@ fn broken_security_fires_once_in_the_room_of_the_breach() {
     {
         let mut journey = world.resource_mut::<Journey>();
         assert!(!journey.simulating(key));
-        let objects = &journey.region.rooms[&key].objects;
+        let objects = &journey.land.region.rooms[&key].objects;
         assert!(objects[0].broken && !objects[1].broken);
-        assert_eq!(journey.rooms[&key].after.bells.len(), 1);
+        assert_eq!(journey.land.rooms[&key].after.bells.len(), 1);
         assert_eq!(
-            journey.rooms[&key]
+            journey.land.rooms[&key]
                 .arrivals
                 .keys()
                 .map(|&i| objects[i].code.as_str())
                 .collect::<Vec<_>>(),
             ["cell0/robobrain", "cell2/robobrain"]
         );
-        journey.wake_room(key);
+        journey.land.wake_room(key);
     }
     schedule.run(&mut world);
     let journey = world.resource::<Journey>();
-    let after = &journey.rooms[&key].after;
+    let after = &journey.land.rooms[&key].after;
     assert!(after.alert.active() && !journey.scene.alert.active());
     assert_eq!(after.bells.len(), 1);
     assert!(
-        journey.region.rooms[&key].objects[..2]
+        journey.land.region.rooms[&key].objects[..2]
             .iter()
             .all(|o| o.broken && o.active_trap().is_none())
     );
     schedule.run(&mut world);
-    let after = &world.resource::<Journey>().rooms[&key].after;
+    let after = &world.resource::<Journey>().land.rooms[&key].after;
     assert!(after.next.is_empty());
     assert_eq!(after.bells.len(), 1);
 }
@@ -751,7 +775,10 @@ fn late_blast_stays_in_its_room_and_runs_once_on_either_side_of_a_return() {
         assert_eq!(world.resource::<Journey>().scene.at, east);
         assert!(world.resource::<Messages<Burst>>().is_empty());
         assert_eq!(
-            world.resource::<Journey>().rooms[&[0; 3]].after.next.len(),
+            world.resource::<Journey>().land.rooms[&[0; 3]]
+                .after
+                .next
+                .len(),
             1
         );
         if !immediate {
@@ -810,8 +837,8 @@ fn offscreen_player_mines_trigger_on_hostile_but_not_reprogrammed_turrets() {
         }
         room.objects.push(gun);
         let key = [x, 0, 0];
-        journey.region.rooms.insert(key, room);
-        let (_, cache) = journey.wake_room(key);
+        journey.land.region.rooms.insert(key, room);
+        let (_, cache) = journey.land.wake_room(key);
         cache
             .motion
             .add_projectile(mine.clone(), Some(Health(10.)), None);
@@ -821,7 +848,7 @@ fn offscreen_player_mines_trigger_on_hostile_but_not_reprogrammed_turrets() {
     for _ in 0..4 * crate::SIMULATION_HZ {
         schedule.run(&mut world);
     }
-    let rooms = &world.resource::<Journey>().rooms;
+    let rooms = &world.resource::<Journey>().land.rooms;
     assert!(rooms[&[-1, 0, 0]].motion.projectiles.is_empty());
     assert_eq!(rooms[&[1, 0, 0]].motion.projectiles.len(), 1);
 }
@@ -837,12 +864,13 @@ fn falling_charges_remain_targets_and_attached_c4_joins_them_offscreen() {
         tile.hp = 10.;
     }
     source.tiles[6] = default();
-    journey.region.rooms.insert(upper, source);
+    journey.land.region.rooms.insert(upper, source);
     journey
+        .land
         .region
         .rooms
         .insert(lower, crate::creature::tests::arena());
-    let (_, cache) = journey.wake_room(upper);
+    let (_, cache) = journey.land.wake_room(upper);
     let catalog = world.resource::<Catalog>();
     let data = world.resource::<PipData>();
     for (id, at) in [
@@ -875,10 +903,10 @@ fn falling_charges_remain_targets_and_attached_c4_joins_them_offscreen() {
     // starts above an open shaft instead.
     {
         let mut journey = world.resource_mut::<Journey>();
-        let charges = &journey.rooms[&upper].motion.projectiles;
+        let charges = &journey.land.rooms[&upper].motion.projectiles;
         assert_eq!(charges.len(), 3);
         assert!(charges[1].item.foot().y > charges[0].item.foot().y);
-        let source = journey.region.rooms.get_mut(&upper).unwrap();
+        let source = journey.land.region.rooms.get_mut(&upper).unwrap();
         for i in 0..6 {
             source.open_breach(i);
         }
@@ -887,8 +915,8 @@ fn falling_charges_remain_targets_and_attached_c4_joins_them_offscreen() {
         schedule.run(&mut world);
     }
     let journey = world.resource::<Journey>();
-    assert!(journey.rooms[&upper].motion.projectiles.is_empty());
-    let landed = &journey.rooms[&lower].motion.projectiles;
+    assert!(journey.land.rooms[&upper].motion.projectiles.is_empty());
+    let landed = &journey.land.rooms[&lower].motion.projectiles;
     assert_eq!(landed.len(), 4);
     let mut stack = landed.iter().filter(|p| p.item.center().x < 2.);
     let bottom = stack.next().unwrap().item.foot().y;
@@ -901,8 +929,8 @@ fn falling_charges_remain_targets_and_attached_c4_joins_them_offscreen() {
         assert_eq!(armed, name.as_ref() == "x37");
         assert_eq!(hp.0, if p.item.placed() { 3. } else { 10. });
     }
-    assert_eq!(journey.resident_devices(lower, 100, 1).count(), 0);
-    assert_eq!(journey.resident_devices(lower, 2, 1).count(), 4);
+    assert_eq!(journey.land.resident_devices(lower, 100, 1).count(), 0);
+    assert_eq!(journey.land.resident_devices(lower, 2, 1).count(), 4);
 }
 
 #[test]
@@ -969,8 +997,8 @@ fn a_grenade_left_in_the_departure_room_hits_residents_and_switches_once() {
     room.objects = vec![enemy, switch];
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
-    journey.region.rooms.insert(key, room);
-    let (_, cache) = journey.wake_room(key);
+    journey.land.region.rooms.insert(key, room);
+    let (_, cache) = journey.land.wake_room(key);
     cache
         .motion
         .add_projectile(grenade.for_departure().unwrap(), None, None);
@@ -979,9 +1007,9 @@ fn a_grenade_left_in_the_departure_room_hits_residents_and_switches_once() {
         schedule.run(&mut world);
     }
     let journey = world.resource::<Journey>();
-    let cache = &journey.rooms[&key];
+    let cache = &journey.land.rooms[&key];
     assert!(cache.motion.projectiles.is_empty());
-    assert_eq!(journey.region.rooms[&key].objects[0].hp, 0.);
+    assert_eq!(journey.land.region.rooms[&key].objects[0].hp, 0.);
     let kills = world.resource::<Messages<quests::Change>>();
     assert_eq!(
         kills
@@ -1001,7 +1029,7 @@ fn a_grenade_left_in_the_departure_room_hits_residents_and_switches_once() {
     );
     assert!(world.resource::<Messages<Trigger>>().is_empty());
     // No return trip or room-local script should be needed for the journal.
-    let guide = journey.region.rooms[&key].objects[0]
+    let guide = journey.land.region.rooms[&key].objects[0]
         .actor
         .as_ref()
         .unwrap()
@@ -1014,7 +1042,7 @@ fn a_grenade_left_in_the_departure_room_hits_residents_and_switches_once() {
     journal.add_systems(quests::resolve);
     journal.run(&mut world);
     assert_eq!(
-        world.resource::<Journey>().campaign.defeats.get(&id),
+        world.resource::<Journey>().campaign.read().defeats.get(&id),
         Some(&1)
     );
 }
@@ -1054,8 +1082,8 @@ fn previous_room_keeps_a_local_chain_and_never_hits_the_player() {
     let at = [-1, 0, 0];
     {
         let mut journey = world.resource_mut::<Journey>();
-        journey.region.rooms.insert(at, room);
-        let (_, cache) = journey.wake_room(at);
+        journey.land.region.rooms.insert(at, room);
+        let (_, cache) = journey.land.wake_room(at);
         cache.motion.sensors.insert(0, default());
         cache.motion.sensors.insert(1, default());
     }
@@ -1067,10 +1095,11 @@ fn previous_room_keeps_a_local_chain_and_never_hits_the_player() {
     for _ in 0..crate::SIMULATION_HZ / REFERENCE_HZ as u32 {
         schedule.run(&mut world);
         let journey = world.resource_mut::<Journey>().into_inner();
-        let room = &journey.region.rooms[&at];
+        let room = &journey.land.region.rooms[&at];
         assert!(!room.objects[0].broken && room.objects[1].hp > 0.);
         assert!(
             !journey
+                .land
                 .rooms
                 .get_mut(&at)
                 .unwrap()
@@ -1078,13 +1107,13 @@ fn previous_room_keeps_a_local_chain_and_never_hits_the_player() {
         );
     }
     schedule.run(&mut world);
-    let pair = &world.resource::<Journey>().region.rooms[&at].objects;
+    let pair = &world.resource::<Journey>().land.region.rooms[&at].objects;
     assert!(pair[0].broken);
     assert!(!pair[1].broken);
     assert_eq!(pair[1].hp, 0.);
     assert_eq!((pair[2].hp, pair[3].hp), (0., 0.));
     schedule.run(&mut world);
-    assert!(world.resource::<Journey>().region.rooms[&at].objects[1].broken);
+    assert!(world.resource::<Journey>().land.region.rooms[&at].objects[1].broken);
     assert_eq!(world.query::<&Vitals>().single(&world).unwrap().health, hp);
     assert_eq!(world.resource::<Room>().objects[0].hp, current_hp);
     assert_eq!(world.resource::<Messages<Trigger>>().len(), 0);
@@ -1117,10 +1146,10 @@ fn adjacent_deaths_chain_once_from_spider_to_plasma_to_pink_cloud() {
     }
     let key = [-1, 0, 0];
     let mut journey = world.resource_mut::<Journey>();
-    journey.region.rooms.insert(key, room);
+    journey.land.region.rooms.insert(key, room);
     // A local hit kills only the spider. The roller must rupture to reach
     // the ghoul, whose plasma death leaves no body that could rise again.
-    let (_, cache) = journey.wake_room(key);
+    let (_, cache) = journey.land.wake_room(key);
     cache
         .after
         .impacts
@@ -1128,12 +1157,12 @@ fn adjacent_deaths_chain_once_from_spider_to_plasma_to_pink_cloud() {
     let mut schedule = test_schedule(&mut world);
     for kind in [4, 6, 19] {
         schedule.run(&mut world);
-        let after = &world.resource::<Journey>().rooms[&key].after;
+        let after = &world.resource::<Journey>().land.rooms[&key].after;
         assert_eq!(after.next.len(), 1, "expected blast type {kind}");
         assert_eq!(after.next[0].hit.kind, kind);
     }
     schedule.run(&mut world);
-    let after = &world.resource::<Journey>().rooms[&key].after;
+    let after = &world.resource::<Journey>().land.rooms[&key].after;
     assert!(after.next.is_empty());
     assert!(matches!(after.tails.as_slice(), [tail] if tail.left == 14));
 }
@@ -1152,6 +1181,7 @@ fn sleeping_pauses_ghoul_revival_and_a_hot_room_waits_for_headroom() {
     obj.id.clone_from(id);
     obj.enabled = true;
     obj.hp = 120.;
+    obj.initialize_unit(Some(0.));
     obj.size = [1., 3.];
     let hp = obj.full_health();
     let feet = vec2(3.5, 1.);
@@ -1172,8 +1202,8 @@ fn sleeping_pauses_ghoul_revival_and_a_hot_room_waits_for_headroom() {
     let key = [-1, 0, 0];
     {
         let mut journey = world.resource_mut::<Journey>();
-        journey.rooms.insert(key, rest);
-        journey.region.rooms.insert(key, room);
+        journey.land.rooms.insert(key, rest);
+        journey.land.region.rooms.insert(key, room);
     }
     world.insert_resource(crate::creature::tests::arena());
     let mut schedule = test_schedule(&mut world);
@@ -1184,9 +1214,18 @@ fn sleeping_pauses_ghoul_revival_and_a_hot_room_waits_for_headroom() {
     };
     second(&mut world);
     assert!(world.resource::<Messages<SpatialCue>>().is_empty());
-    world.resource_mut::<Journey>().schedule.touch(key);
+    world.resource_scope(|world, mut journey: Mut<Journey>| {
+        journey
+            .land
+            .rescale_rooms(2, world.resource::<CreatureData>());
+    });
+    world.resource_mut::<Journey>().land.schedule.touch(key);
     second(&mut world);
-    assert!(world.resource::<Journey>().rooms[&key].creatures.is_empty());
+    assert!(
+        world.resource::<Journey>().land.rooms[&key]
+            .creatures
+            .is_empty()
+    );
     assert_eq!(
         world
             .resource::<Messages<SpatialCue>>()
@@ -1197,6 +1236,7 @@ fn sleeping_pauses_ghoul_revival_and_a_hot_room_waits_for_headroom() {
     );
     world
         .resource_mut::<Journey>()
+        .land
         .region
         .rooms
         .get_mut(&key)
@@ -1205,11 +1245,16 @@ fn sleeping_pauses_ghoul_revival_and_a_hot_room_waits_for_headroom() {
         .hp = 10.;
     second(&mut world);
     let journey = world.resource::<Journey>();
-    let cache = &journey.rooms[&key];
-    assert!(!journey.region.rooms[&key].tiles[ceiling].solid);
+    let cache = &journey.land.rooms[&key];
+    assert!(!journey.land.region.rooms[&key].tiles[ceiling].solid);
     assert!(cache.motion.corpses.is_empty());
-    assert_eq!(cache.creatures[&0].health.0, hp);
-    assert_eq!(journey.region.rooms[&key].objects[0].hp, hp);
+    let risen = &journey.land.region.rooms[&key].objects[0];
+    assert!(risen.hp > hp);
+    assert_eq!(cache.creatures[&0].health.0, risen.hp);
+    assert_eq!(
+        cache.creatures[&0].brain.combat_level(),
+        risen.encounter_level()
+    );
     assert_eq!(cache.creatures[&0].position.0, feet + Vec2::Y * 1.5);
     assert!(cache.motion.pending.is_empty());
     assert!(world.resource::<Messages<Experience>>().is_empty());
@@ -1232,12 +1277,13 @@ fn contact_immunity_expires_after_a_body_comes_to_rest() {
     let key = [-1, 0, 0];
     let mut journey = Journey::default();
     obj.remember_corpse();
-    journey
-        .rooms
-        .entry(key)
-        .or_default()
-        .motion
-        .keep_body(Prop(0), pos, brain, resistance, body);
+    journey.land.rooms.entry(key).or_default().motion.keep_body(
+        Prop(0),
+        pos,
+        brain,
+        resistance,
+        body,
+    );
     room.objects.push(obj);
     let region: Region = crate::content::test_game().decode("region").unwrap();
     let mut chest = region
@@ -1251,13 +1297,13 @@ fn contact_immunity_expires_after_a_body_comes_to_rest() {
     chest.center = [3.5, 1.375];
     chest.angle = 0.;
     room.objects.push(chest);
-    journey.region.rooms.insert(key, room);
-    journey.schedule.touch(key);
+    journey.land.region.rooms.insert(key, room);
+    journey.land.schedule.touch(key);
     let mut schedule = arena_schedule(&mut world, journey);
     let expiry = (20 * crate::SIMULATION_HZ).div_ceil(REFERENCE_HZ as u32);
     for tick in 1..=expiry {
         schedule.run(&mut world);
-        let motion = &world.resource::<Journey>().rooms[&key].motion;
+        let motion = &world.resource::<Journey>().land.rooms[&key].motion;
         let brain = &motion.corpses[0].1.brain;
         assert!(motion.scene.is_none());
         if tick == expiry {
@@ -1266,12 +1312,19 @@ fn contact_immunity_expires_after_a_body_comes_to_rest() {
         assert_eq!(brain.accepts_box(), tick == expiry);
     }
     let mut journey = world.resource_mut::<Journey>();
-    journey.region.rooms.get_mut(&key).unwrap().objects.pop();
-    let motion = &mut journey.rooms.get_mut(&key).unwrap().motion;
+    journey
+        .land
+        .region
+        .rooms
+        .get_mut(&key)
+        .unwrap()
+        .objects
+        .pop();
+    let motion = &mut journey.land.rooms.get_mut(&key).unwrap().motion;
     let supported = motion.corpses[0].1.position.0.y;
     motion.remove_body(1);
     schedule.run(&mut world);
-    let fallen = &world.resource::<Journey>().rooms[&key].motion.corpses[0].1;
+    let fallen = &world.resource::<Journey>().land.rooms[&key].motion.corpses[0].1;
     assert!(!fallen.brain.rides(1) && fallen.position.0.y < supported);
 }
 
@@ -1367,16 +1420,16 @@ fn previous_room_resolves_fire_on_cached_bodies_and_respects_blast_target_scope(
     let key = [-1, 0, 0];
     {
         let mut journey = world.resource_mut::<Journey>();
-        journey.rooms.insert(key, old);
-        journey.schedule.touch(key);
-        journey.region.rooms.insert(key, room);
+        journey.land.rooms.insert(key, old);
+        journey.land.schedule.touch(key);
+        journey.land.region.rooms.insert(key, room);
     }
     world.insert_resource(crate::creature::tests::arena());
     let mut schedule = test_schedule(&mut world);
     schedule.run(&mut world);
     {
         let mut journey = world.resource_mut::<Journey>();
-        let cache = journey.rooms.get_mut(&key).unwrap();
+        let cache = journey.land.rooms.get_mut(&key).unwrap();
         assert_eq!(cache.motion.corpses.len(), 1);
         assert!(cache.motion.pending.is_empty());
         cache.after.next.push(Blast::local(fire));
@@ -1384,7 +1437,7 @@ fn previous_room_resolves_fire_on_cached_bodies_and_respects_blast_target_scope(
     for _ in 0..crate::SIMULATION_HZ / REFERENCE_HZ as u32 {
         schedule.run(&mut world);
     }
-    let cache = &world.resource::<Journey>().rooms[&key];
+    let cache = &world.resource::<Journey>().land.rooms[&key];
     assert!(cache.motion.corpses.is_empty());
     assert!(matches!(
         cache.motion.pending.as_slice(),

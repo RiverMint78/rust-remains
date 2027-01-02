@@ -205,12 +205,12 @@ fn velvet_obeys_clinic_restrictions_and_charges_only_kindness() {
     menu.cursor = Some(hp);
     menu.point(data);
     assert!(menu.hover == Target::Clinic(Service::Charity, Health));
-    assert!(menu.blocked_in_rat_form());
+    assert!(menu.requires_control());
     menu.cursor = Some(hp + Vec2::Y * ROW_HEIGHT);
     assert!(menu.hit(data) == Target::Outside);
     menu.section = Section::Status;
     menu.hover = Target::Row(Line::Stat(0));
-    assert!(!menu.blocked_in_rat_form());
+    assert!(!menu.requires_control());
 
     let caps = catalog.find(Kind::Item, "money", 0).unwrap();
     let kindness = catalog.find(Kind::Item, "good", 0).unwrap();

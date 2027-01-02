@@ -5,7 +5,7 @@ use super::{
 };
 use crate::vector::Artwork;
 use crate::{
-    client::UiFont,
+    client::{PlayerView, UiFont, ViewOf},
     input::{Action, Bindings, InputButton},
     pip::{Menu, OpenPanels},
     play::save::Loaded,
@@ -24,9 +24,19 @@ pub(crate) struct StoryView;
 
 impl Plugin for StoryView {
     fn build(&self, app: &mut App) {
+        super::actor::install_view(app);
         app.init_resource::<lesson::Lessons>()
             .add_systems(Startup, setup)
-            .add_systems(OpenPanels, (lesson::collect, lesson::display).chain())
+            .add_observer(attach_curtain)
+            .add_systems(Update, curtains)
+            .add_systems(
+                OpenPanels,
+                (
+                    lesson::collect.run_if(not(resource_exists::<crate::play::PartyRules>)),
+                    lesson::display,
+                )
+                    .chain(),
+            )
             .add_systems(Update, animate)
             .add_systems(Update, (redraw, scene::display).before(animate))
             .add_systems(Update, place_hint.after(redraw))
@@ -66,8 +76,13 @@ fn setup(mut commands: Commands, server: Res<Artwork>) {
     commands.insert_resource(MouseFrames(
         ["story/mouse0", "story/mouse1"].map(|key| server.load(key)),
     ));
+}
+
+fn attach_curtain(event: On<Add<PlayerView>>, mut commands: Commands) {
     commands.spawn((
         Blackout,
+        ViewOf(event.entity),
+        UiTargetCamera(event.entity),
         GlobalZIndex(WORLD_CURTAIN),
         Node {
             position_type: PositionType::Absolute,
@@ -585,6 +600,29 @@ fn place_hint(
     }
 }
 
+// A recall affects the operator's screen, never another player in the room.
+// No local host or open story panel is required in a guest's room.
+fn curtains(
+    state: Res<StoryState>,
+    cameras: Query<&PlayerView>,
+    players: Query<&crate::play::Vitals>,
+    mut masks: Query<(&ViewOf, &mut BackgroundColor, &mut GlobalZIndex), With<Blackout>>,
+) {
+    for (camera, mut color, mut layer) in &mut masks {
+        let view = cameras.get(camera.0).unwrap();
+        let script = state.for_actor(view.seat);
+        let recall = players
+            .get(view.operator)
+            .ok()
+            .and_then(|stats| stats.downed);
+        let alpha = script
+            .map_or(0., StoryState::blackout)
+            .max(recall.map_or(0., super::Downed::blackout));
+        color.set_if_neq(BackgroundColor(Color::BLACK.with_alpha(alpha)));
+        layer.set_if_neq(GlobalZIndex(script.map_or(WORLD_CURTAIN, curtain_layer)));
+    }
+}
+
 fn animate(
     state: Res<StoryState>,
     modes: (
@@ -593,16 +631,11 @@ fn animate(
         Res<lesson::Lessons>,
     ),
     mouse: Res<MouseFrames>,
-    mut black: Single<(&mut BackgroundColor, &mut GlobalZIndex), With<Blackout>>,
     mut captions: Query<&mut Visibility, With<Captions>>,
     mut hints: Query<&mut TextColor, With<HintSpan>>,
     mut cursor: Query<&mut ImageNode, With<Continue>>,
 ) {
     let (menu, sats, lessons) = modes;
-    black
-        .0
-        .set_if_neq(BackgroundColor(Color::BLACK.with_alpha(state.blackout())));
-    black.1.set_if_neq(GlobalZIndex(curtain_layer(&state)));
     for mut visible in &mut captions {
         visible.set_if_neq(
             if menu.open_for(crate::play::PlayerId::HOST) || sats.planning() || lessons.active() {

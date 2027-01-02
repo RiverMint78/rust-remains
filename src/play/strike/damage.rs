@@ -2,7 +2,7 @@
 //! Each simulation owns delivery of feedback, loot and room events.
 use super::*;
 use crate::{
-    creature::{Defense, FatalHit, Species, Turret, TurretSpec},
+    creature::{Defense, FatalHit, Species, Stats, Turret, TurretSpec},
     pip_data::{CombatTarget, PipData},
 };
 
@@ -39,6 +39,11 @@ impl HitEffects {
         self.delivery() == Delivery::Impact
     }
 
+    pub(in crate::play) fn contact_sound(self) -> Option<&'static str> {
+        matches!(self.periodic, Some(Periodic::SlimeContact(_)))
+            .then_some(crate::creature::SLIME_SIZZLE)
+    }
+
     pub(crate) fn credits_player(self) -> bool {
         self.companion.is_none()
             && self.resident_attacker.is_none()
@@ -67,8 +72,53 @@ impl HitEffects {
         )
     }
 
-    pub(in crate::play) fn hits_remains(self, kind: u8) -> bool {
-        !self.body_contact() && kind != 7
+    // A sting can deal ordinary damage even where its Pink Cloud is
+    // ineffective. Filter the payload in the room that received the hit.
+    pub(in crate::play) fn for_unit(
+        mut self,
+        room: &Room,
+        data: &PipData,
+        kind: u8,
+    ) -> Option<Self> {
+        if room.unit_immunity(data, kind) {
+            return None;
+        }
+        if matches!(self.affliction.map(|p| p.kind), Some(Affliction::PinkCloud))
+            && room.unit_immunity(data, 19)
+        {
+            self.affliction = None;
+        }
+        Some(self)
+    }
+
+    pub(super) fn apply_status(
+        self,
+        target: &mut Ailments,
+        stats: Option<(&Stats, u8)>,
+        data: &PipData,
+        absorbed: bool,
+    ) -> Option<&'static str> {
+        let mut label = None;
+        if let Some(proc) = self.affliction
+            && target.accepts_status(stats, proc.kind)
+            && proc.triggered()
+        {
+            let key = target.weapon_effect(proc.kind, proc.power, self.ailment_owner(), data);
+            // Only the player receives a notice for a new cut.
+            label = (!matches!(proc.kind, Affliction::Cut)).then_some(key);
+            if absorbed
+                && matches!(proc.kind, Affliction::Chemburn)
+                && let Some(Periodic::SlimeContact(source)) = self.periodic
+            {
+                target.blocked_splash(source, proc.power);
+            }
+        }
+        // Incendiary ammunition can ignite even after another affliction.
+        if let Some(power) = self.incendiary {
+            label =
+                Some(target.weapon_effect(Affliction::Burning, power, self.ailment_owner(), data));
+        }
+        label
     }
 
     // Bullet.explBullet rolls unowned blasts on contact. A weapon's roll
@@ -84,12 +134,31 @@ impl HitEffects {
 
 pub(in crate::play) struct Attack<'a> {
     obj: &'a Object,
+    hp: f32,
     data: &'a PipData,
     pub(in crate::play) species: Option<&'a Species>,
     pub(in crate::play) fixture: Option<&'a TurretSpec>,
     profile: Option<&'a CombatTarget>,
     effects: HitEffects,
     kind: u8,
+}
+
+/// The same components are borrowed from ECS or a parked resident.
+pub(in crate::play) struct Victim<'a> {
+    pub health: &'a mut Health,
+    pub brain: Option<&'a mut Brain>,
+    pub mount: Option<&'a mut Turret>,
+    pub remains: Option<&'a mut Remains>,
+    pub training: Option<&'a mut Ailments>,
+}
+
+impl Victim<'_> {
+    // Only a reforming body can still pay out. The finisher supplies the
+    // weapon, but the player who downed the ghoul keeps the kill.
+    pub(in crate::play) fn pending_reward(&self, owner: PlayerId) -> Option<PlayerId> {
+        self.remains.as_ref().filter(|body| body.reforming())?;
+        Some(self.brain.as_ref().map_or(owner, |b| b.reward_owner))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +178,7 @@ pub(crate) struct Wound {
 #[derive(Clone, Copy, Default)]
 pub(in crate::play) struct Threat {
     pub alert: bool,
+    pub search_player: bool,
     incident: Option<Provocation>,
 }
 
@@ -183,15 +253,16 @@ impl Wound {
 
     /// Contact already transferred momentum. Shock uses the full wound, but a
     /// thrown object provokes only when it actually lowered the victim's HP.
-    pub(crate) fn react_to_impact(
+    pub(crate) fn apply_impact(
         self,
+        (obj, species): (&Object, &Species),
+        hp: &mut Health,
         brain: &mut Brain,
-        obj: &Object,
-        before: f32,
-        remaining: Health,
-    ) -> bool {
+    ) -> (Option<FatalHit>, bool) {
+        let before = hp.0;
+        let death = self.hurt(obj, hp, Some(species));
         brain.direct_hit(self.amount / obj.full_health(), Vec2::ZERO);
-        remaining.0 < before
+        (death, hp.0 < before)
     }
 
     pub(crate) fn number(self, target: Entity, center: Vec2, time: f64) -> CombatNumber {
@@ -234,12 +305,7 @@ impl Wound {
         }
     }
 
-    pub(crate) fn hurt(
-        self,
-        obj: &Object,
-        hp: &mut Health,
-        species: Option<&Species>,
-    ) -> Option<FatalHit> {
+    fn hurt(self, obj: &Object, hp: &mut Health, species: Option<&Species>) -> Option<FatalHit> {
         // Wave spawns never leave a recoverable body, irrespective of the
         // source of damage or which side of a doorway the victim is on.
         let body_hp = species
@@ -255,19 +321,19 @@ impl Wound {
     }
 }
 
-#[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires the compiled boss challenge"]
 fn enclave_pilots_disintegrate_on_physical_and_weapon_kills() {
     let (world, ..) = super::mortal_target();
     let obj = &super::challenge_actor("bossencl3");
-    let attack = Attack::new(
-        obj,
+    let attack = Attack::against(
+        (obj, 10.),
         2,
         HitEffects::plain(),
         world.resource(),
         world.resource(),
-    );
+    )
+    .unwrap();
     let hit = Wound::physical(2, 5., Defense::new(5., 0., false));
     let mut hp = Health(10.);
     assert!(hit.hurt(obj, &mut hp, attack.species).is_none());
@@ -275,11 +341,15 @@ fn enclave_pilots_disintegrate_on_physical_and_weapon_kills() {
 
     let mut weapon_hp = hp;
     let impact = hit.hurt(obj, &mut hp, attack.species);
-    let (weapon, _) = attack.hit_creature(
-        &mut weapon_hp,
+    let (weapon, _) = attack.apply(
+        Victim {
+            health: &mut weapon_hp,
+            brain: None,
+            mount: None,
+            remains: None,
+            training: None,
+        },
         hit,
-        None,
-        None,
         default(),
         (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO),
     );
@@ -350,7 +420,6 @@ fn blocked_contacts_still_provoke_but_only_direct_impacts_strike_metal() {
     }
 }
 
-#[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires compiled turret data"]
 fn sneak_attack_accepts_a_patrolling_turret_without_a_creature_brain() {
@@ -362,21 +431,14 @@ fn sneak_attack_accepts_a_patrolling_turret_without_a_creature_brain() {
     let mut mount = Turret::mounted(obj, &creatures.turrets["turret1"], "", obj.hp);
     let mut effects = HitEffects::plain();
     effects.sneak = 1.;
-    let attack = Attack::new(obj, 0, effects, data, creatures);
+    let attack = Attack::against((obj, obj.hp), 0, effects, data, creatures).unwrap();
     let hit = attack
-        .roll(
-            obj.hp,
-            (100., Vec2::X),
-            None,
-            Some(&mut mount),
-            Some(&stats),
-        )
+        .roll((100., Vec2::X), None, Some(&mut mount), Some(&stats))
         .unwrap();
     assert!(hit.sneak);
     assert_eq!(hit.amount, hit.defense.amount * 2.);
 }
 
-#[cfg(all(test, feature = "client"))]
 #[test]
 #[ignore = "requires compiled creatures and their faction data"]
 fn a_corpse_loses_friendly_fire_protection_from_blasts_and_clouds() {
@@ -391,9 +453,10 @@ fn a_corpse_loses_friendly_fire_protection_from_blasts_and_clouds() {
     ] {
         let mut effects = HitEffects::plain();
         effects.periodic = Some(periodic);
-        let attack = Attack::new(obj, 4, effects, data, species);
-        assert_eq!(attack.faction_scale(1.), 0.25);
-        assert_eq!(attack.faction_scale(0.), 1.);
+        for (hp, scale) in [(1., 0.25), (0., 1.)] {
+            let attack = Attack::against((obj, hp), 4, effects, data, species).unwrap();
+            assert_eq!(attack.faction_scale(), scale);
+        }
     }
 }
 
@@ -420,20 +483,15 @@ impl crate::creature::Penetration<'_> {
         mount: Option<&mut Turret>,
         hit: &mut crate::creature::ResidentRound,
     ) -> f32 {
-        if room.unit_immunity(self.data, hit.kind)
-            || hp <= 0. && !hit.effects.hits_remains(hit.kind)
-        {
+        let Some(effects) = hit.effects.for_unit(room, self.data, hit.kind) else {
             return 0.;
-        }
+        };
         let obj = &room.objects[index];
-        let attack = Attack::new(obj, hit.kind, hit.effects, self.data, self.actors);
-        hit.wound = attack.roll(
-            hp,
-            (hit.damage, hit.direction),
-            brain,
-            mount,
-            Some(self.stats),
-        );
+        let Some(attack) = Attack::against((obj, hp), hit.kind, effects, self.data, self.actors)
+        else {
+            return 0.;
+        };
+        hit.wound = attack.roll((hit.damage, hit.direction), brain, mount, Some(self.stats));
         let (armor, amount) = Wound::penetration(hit.wound);
         ranged::remaining(self.power, self.pierce, armor, amount, obj.full_health())
     }
@@ -462,15 +520,19 @@ impl crate::creature::Penetration<'_> {
 }
 
 impl<'a> Attack<'a> {
-    pub(in crate::play) fn new(
-        obj: &'a Object,
+    pub(in crate::play) fn against(
+        (obj, hp): (&'a Object, f32),
         kind: u8,
         effects: HitEffects,
         data: &'a PipData,
         creatures: &'a CreatureData,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        if hp <= 0. && (effects.body_contact() || kind == 7) {
+            return None;
+        }
+        Some(Self {
             obj,
+            hp,
             data,
             species: creatures.entries.get(&obj.id),
             fixture: if obj.is_turret() {
@@ -481,19 +543,19 @@ impl<'a> Attack<'a> {
             profile: data.targets.get(obj.combat_profile()),
             effects,
             kind,
-        }
+        })
     }
 
-    pub(in crate::play) fn traits(&self) -> &[String] {
+    fn traits(&self) -> &[String] {
         self.profile
             .map_or(&[][..], |profile| profile.traits.as_slice())
     }
 
-    pub(in crate::play) fn faction_scale(&self, hp: f32) -> f32 {
+    pub(in crate::play) fn faction_scale(&self) -> f32 {
         let obj = self.obj;
         // Unit.die clears the faction. In the active room only ECS health
         // reflects the death, even if the room's saved object is still alive.
-        if hp <= 0. {
+        if self.hp <= 0. {
             return 1.;
         }
         let source = match self.effects.periodic {
@@ -522,13 +584,8 @@ impl<'a> Attack<'a> {
     }
 
     // Reject immune factions and repeated body contact before rolling defense.
-    pub(in crate::play) fn strength(
-        &self,
-        hp: f32,
-        raw: f32,
-        brain: Option<&mut Brain>,
-    ) -> Option<f32> {
-        let scale = self.faction_scale(hp);
+    pub(in crate::play) fn strength(&self, raw: f32, brain: Option<&mut Brain>) -> Option<f32> {
+        let scale = self.faction_scale();
         if scale == 0. || self.effects.body_contact() && brain.is_some_and(|b| !b.try_ram()) {
             return None;
         }
@@ -539,13 +596,13 @@ impl<'a> Attack<'a> {
     /// wears protection and refreshes the on-screen target indicator.
     pub(in crate::play) fn roll(
         &self,
-        hp: f32,
         (mut amount, direction): (f32, Vec2),
         mut brain: Option<&mut Brain>,
         mut mount: Option<&mut Turret>,
         stats: Option<&Vitals>,
     ) -> Option<Wound> {
         let obj = self.obj;
+        let hp = self.hp;
         let kind = self.kind;
         let effects = self.effects;
         if obj.kind == Kind::Mine && kind == 7 || brain.as_deref().is_some_and(Brain::collapsing) {
@@ -660,6 +717,10 @@ impl<'a> Attack<'a> {
         })
     }
 
+    pub(in crate::play) fn living(&self) -> bool {
+        self.hp > 0. && !self.obj.mechanical_trap()
+    }
+
     pub(in crate::play) fn threat(
         &self,
         hit: Wound,
@@ -667,22 +728,56 @@ impl<'a> Attack<'a> {
         source: Option<(Offender, Group)>,
         brain: Option<&Brain>,
     ) -> Threat {
+        if !self.living() {
+            return Threat::default();
+        }
         let incident = Provocation::new(index, self.obj, at, source);
-        let alert = hit.alerts(self.effects, incident.map(|h| h.who), brain);
-        Threat { alert, incident }
+        let who = incident.map(|h| h.who);
+        let alert = hit.alerts(self.effects, who, brain);
+        let search_player = alert && hit.amount > 0. && matches!(who, Some(Offender::Player(_)));
+        Threat {
+            alert,
+            search_player,
+            incident,
+        }
     }
 
     // Apply a rolled weapon wound once, whether the room owns ECS entities
     // or sleeping bodies. Remains can ignite and move but cannot fight back.
-    pub(in crate::play) fn hit_creature(
+    pub(in crate::play) fn apply(
         &self,
-        hp: &mut Health,
+        victim: Victim,
         hit: Wound,
-        remains: Option<&mut Remains>,
-        brain: Option<&mut Brain>,
         threat: Threat,
         (center, direction, impulse): (Vec2, Vec2, Vec2),
     ) -> (Option<FatalHit>, Option<&'static str>) {
+        let Victim {
+            health: hp,
+            brain,
+            mount,
+            remains,
+            training,
+        } = victim;
+        // Mines keep their casings until the fuse step. Traps never bleed
+        // or leave corpses.
+        if self.obj.mechanical_trap() {
+            hp.hurt(hit.amount);
+            return (None, None);
+        }
+        if self.obj.kind == Kind::Training {
+            // Training targets recover from lethal hits without clearing statuses.
+            hp.hurt(hit.amount);
+            if !hp.alive() {
+                hp.0 = self.obj.full_health();
+            }
+            let label = training
+                .filter(|_| hit.amount > 0.)
+                .and_then(|status| self.effects.apply_status(status, None, self.data, false));
+            return (None, label);
+        }
+        if self.obj.is_turret() {
+            return self.hit_turret(hp, hit, mount, threat.offender(), impulse);
+        }
         let postmortem = remains.is_some();
         let death = match remains {
             Some(body) => body
@@ -754,22 +849,22 @@ impl<'a> Attack<'a> {
             && fastrand::f32() < amount / self.obj.full_health()
     }
 
-    pub(in crate::play) fn hit_turret(
+    fn hit_turret(
         &self,
         hp: &mut Health,
         hit: Wound,
         mount: Option<&mut Turret>,
         offender: Option<Offender>,
         impulse: Vec2,
-    ) -> (bool, Option<FatalHit>) {
+    ) -> (Option<FatalHit>, Option<&'static str>) {
         let obj = self.obj;
         let death = hit.hurt(obj, hp, self.species);
         let Some(mount) = mount else {
-            return (false, death);
+            return (death, None);
         };
         mount.death = death.map(|hit| hit.cause);
         if obj.severed() {
-            return (false, death);
+            return (death, None);
         }
         if hit.amount > 0.
             && let Some(who) = offender
@@ -796,9 +891,9 @@ impl<'a> Attack<'a> {
         }
         if hp.alive() && self.shorts(hit.amount) {
             mount.short_circuit();
-            return (true, death);
+            return (death, Some("gui/kz"));
         }
-        (false, death)
+        (death, None)
     }
 
     // Unit.damage has one status label per hit. Update the actor even when

@@ -1,17 +1,16 @@
 //! Location.lighting and Tile.updVisi. The source samples tile corners in
 //! top-down pixel coordinates. Collision and rendering use bottom-up tiles.
 use super::{Journey, Player, REFERENCE_HZ, Room, TILE};
+use crate::room::RoomKey;
 use bevy::prelude::*;
-use std::collections::BTreeMap;
-#[cfg(feature = "coop")]
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-#[cfg(feature = "coop")]
+#[cfg(any(feature = "client", feature = "coop"))]
 /// Shared discovery travels with the expedition. Personal samples and saves
 /// never read it back into the actor's private exploration history.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Survey {
-    rooms: BTreeMap<crate::room::RoomKey, Arc<[Sample]>>,
+    rooms: BTreeMap<RoomKey, Arc<[Sample]>>,
 }
 
 #[cfg(feature = "client")]
@@ -58,12 +57,11 @@ impl Sample {
 /// through the current journey. Neither the UI nor the camera owns these values.
 #[derive(Component, Default)]
 pub struct Vision {
-    at: Option<crate::room::RoomKey>,
+    at: Option<RoomKey>,
     size: IVec2,
     field: Vec<Sample>,
-    #[cfg(feature = "coop")]
     shared: Option<(Arc<[Sample]>, u64)>,
-    history: BTreeMap<crate::room::RoomKey, Vec<Sample>>,
+    history: BTreeMap<RoomKey, Vec<Sample>>,
     phase: f32,
     sampled_feet: Vec2,
     transition: u8,
@@ -81,9 +79,44 @@ pub(super) struct Exploration {
     pending: Vec<(usize, u8)>,
 }
 
+#[cfg(all(feature = "client", feature = "coop"))]
 impl Vision {
-    #[cfg(feature = "client")]
-    pub(super) fn rediscover(&mut self, room: &Room, at: crate::room::RoomKey, actor: &Player) {
+    pub(crate) fn observe(&self, previous: Option<u64>) -> Option<(u64, Self)> {
+        (previous != Some(self.generation)).then(|| {
+            (
+                self.generation,
+                Self {
+                    at: self.at,
+                    size: self.size,
+                    field: if self.shared.is_none() {
+                        self.field.clone()
+                    } else {
+                        default()
+                    },
+                    shared: self.shared.clone(),
+                    history: if previous.is_none() {
+                        self.history.clone()
+                    } else {
+                        default()
+                    },
+                    generation: self.generation,
+                    ..default()
+                },
+            )
+        })
+    }
+
+    pub(crate) fn accept(&mut self, mut next: Self) {
+        if self.at == next.at {
+            next.history = std::mem::take(&mut self.history);
+        }
+        *self = next;
+    }
+}
+
+#[cfg(feature = "client")]
+impl Vision {
+    pub(super) fn rediscover(&mut self, room: &Room, at: RoomKey, actor: &Player) {
         if self.at == Some(at) {
             self.at = None;
         }
@@ -91,31 +124,32 @@ impl Vision {
         self.enter(room, at, actor);
     }
 
-    #[cfg(feature = "client")]
     pub(super) fn take_for_departure(&mut self) -> Self {
         let old = std::mem::take(self);
         self.generation = old.generation;
         old
     }
 
-    #[cfg(feature = "client")]
-    pub(crate) fn replace(&mut self, mut loaded: Self) {
+    pub(super) fn after_load(mut self, previous: &Self) -> Self {
         // The GPU mask can outlive a load into the very same room.
         debug_assert!(
-            loaded.at.is_some(),
+            self.at.is_some(),
             "enter the destination before publishing its sight"
         );
-        loaded.generation = self.generation.wrapping_add(1);
-        *self = loaded;
+        self.generation = previous.generation.wrapping_add(1);
+        self
     }
 
-    #[cfg(feature = "client")]
-    pub(super) fn snapshot(&self, at: crate::room::RoomKey) -> Option<Exploration> {
-        let field = if self.at == Some(at) {
-            &self.field
+    fn personal(&self, at: RoomKey) -> Option<&[Sample]> {
+        if self.at == Some(at) {
+            Some(&self.field)
         } else {
-            self.history.get(&at)?
-        };
+            self.history.get(&at).map(Vec::as_slice)
+        }
+    }
+
+    pub(super) fn snapshot(&self, at: RoomKey) -> Option<Exploration> {
+        let field = self.personal(at)?;
         // Ties to even keep 0.1 visible for pointing and 0.3 hidden for
         // unit detection, matching the inclusive and strict comparisons.
         let encode = |v: f64| (v * 255.).round_ties_even() as u8;
@@ -132,8 +166,7 @@ impl Vision {
         Some(Exploration { light, pending })
     }
 
-    #[cfg(feature = "client")]
-    pub(super) fn remember(&mut self, at: crate::room::RoomKey, room: &Room, saved: Exploration) {
+    pub(super) fn remember(&mut self, at: RoomKey, room: &Room, saved: Exploration) {
         debug_assert_eq!(saved.light.len(), room.tiles.len());
         let decode = |v: u8| f64::from(v) / 255.;
         let mut field: Vec<_> = saved
@@ -155,11 +188,10 @@ impl Vision {
 
     /// Map pixels use the brightest of the same four corner samples as
     /// Location.drawMap. History is read in place, without a save snapshot.
-    #[cfg(feature = "client")]
     pub(crate) fn map_light(
         &self,
         journey: &Journey,
-        at: crate::room::RoomKey,
+        at: RoomKey,
         width: usize,
         x: usize,
         y: usize,
@@ -178,31 +210,21 @@ impl Vision {
         (light * 255.) as u8
     }
 
-    #[cfg(feature = "client")]
-    fn map_field<'a>(
-        &'a self,
-        _journey: &'a Journey,
-        at: crate::room::RoomKey,
-    ) -> Option<&'a [Sample]> {
-        #[cfg(feature = "coop")]
+    fn map_field<'a>(&'a self, journey: &'a Journey, at: RoomKey) -> Option<&'a [Sample]> {
         if self.shared.is_some()
-            && let Some(field) = _journey.survey.rooms.get(&at)
+            && let Some(field) = journey.land.survey.rooms.get(&at)
         {
             return Some(field);
         }
-        if self.at == Some(at) {
-            Some(&self.field)
-        } else {
-            self.history.get(&at).map(Vec::as_slice)
-        }
+        self.personal(at)
     }
+}
 
+impl Vision {
     fn visible(&self) -> &[Sample] {
-        #[cfg(feature = "coop")]
-        if let Some((samples, _)) = &self.shared {
-            return samples;
-        }
-        &self.field
+        self.shared
+            .as_ref()
+            .map_or(&self.field, |(samples, _)| samples)
     }
 
     fn level(&self, point: IVec2) -> f64 {
@@ -249,15 +271,12 @@ impl Vision {
         self.level(self.grid_point(center).floor().as_ivec2()) > 0.3
     }
 
-    pub(super) fn enter(&mut self, room: &Room, at: crate::room::RoomKey, actor: &Player) {
+    pub(super) fn enter(&mut self, room: &Room, at: RoomKey, actor: &Player) {
         let spawn = self.at.is_none() && !self.history.contains_key(&at);
         if let Some(from) = self.at.replace(at) {
             self.history.insert(from, std::mem::take(&mut self.field));
         }
-        #[cfg(feature = "coop")]
-        {
-            self.shared = None;
-        }
+        self.shared = None;
         self.size = ivec2(room.columns, room.rows);
         self.field = self.history.remove(&at).unwrap_or_else(|| {
             let level = if room.sight.clear { 1. } else { 0. };
@@ -437,90 +456,103 @@ pub(super) fn start(
 
 pub(super) fn update(
     room: Res<Room>,
-    journey: ResMut<Journey>,
-    #[cfg(feature = "coop")] rules: Option<Res<super::coop::Rules>>,
+    journey: Res<Journey>,
     mut players: Query<(&Player, &mut Vision)>,
     time: Res<Time<Fixed>>,
-    #[cfg(feature = "coop")] mut observers: Local<usize>,
 ) {
     let at = journey.scene.at;
-    #[cfg(feature = "coop")]
-    let sharing = rules.is_some_and(|rules| rules.shared_sight);
-    #[cfg(feature = "coop")]
-    let mut refresh = *observers != players.iter().len();
     for (actor, mut vision) in &mut players {
         if vision.at != Some(at) {
             vision.enter(&room, at, actor);
         } else {
             vision.step(&room, actor, time.delta_secs());
         }
-        #[cfg(feature = "coop")]
-        if sharing {
-            refresh |= vision
-                .shared
-                .as_ref()
-                .is_none_or(|(_, n)| *n != vision.generation);
-        } else if vision.shared.take().is_some() {
-            vision.generation = vision.generation.wrapping_add(1);
-        }
     }
-    #[cfg(feature = "coop")]
-    if sharing && refresh {
-        *observers = players.iter().len();
-        let mut journey = journey;
-        // Drop the room's shared references before updating its mask in place.
-        // Fading rooms show only current sight. Elsewhere the team keeps its map.
-        for (_, mut vision) in &mut players {
-            vision.shared = None;
-        }
-        let field = journey
-            .survey
-            .rooms
-            .entry(at)
-            .or_insert_with(|| Arc::from(vec![Sample::default(); room.tiles.len()]));
-        let samples = Arc::make_mut(field);
-        if room.sight.fade {
-            samples.fill(default());
-        }
-        for (_, vision) in &players {
-            for (combined, personal) in samples.iter_mut().zip(&vision.field) {
-                combined.level = combined.level.max(personal.level);
+}
+
+// Merge only after transfers have settled. Each room owns its observer count,
+// while the journey carries earlier discoveries across rooms.
+#[cfg(feature = "coop")]
+pub(super) fn share(
+    room: Res<Room>,
+    mut journey: ResMut<Journey>,
+    rules: Res<super::PartyRules>,
+    mut players: Query<&mut Vision, With<Player>>,
+    mut observers: Local<usize>,
+) {
+    if !rules.shared_sight {
+        for mut vision in &mut players {
+            if vision.shared.take().is_some() {
+                vision.generation = vision.generation.wrapping_add(1);
             }
         }
-        for (_, mut vision) in &mut players {
-            vision.generation = vision.generation.wrapping_add(1);
-            vision.shared = Some((field.clone(), vision.generation));
+        return;
+    }
+    let count = players.iter().len();
+    if *observers == count
+        && players.iter().all(|vision| {
+            vision
+                .shared
+                .as_ref()
+                .is_some_and(|(_, stamp)| *stamp == vision.generation)
+        })
+    {
+        return;
+    }
+    *observers = count;
+    // Drop the room's references before updating its mask in place.
+    for mut vision in &mut players {
+        vision.shared = None;
+    }
+    let at = journey.scene.at;
+    let field = journey
+        .land
+        .survey
+        .rooms
+        .entry(at)
+        .or_insert_with(|| Arc::from(vec![Sample::default(); room.tiles.len()]));
+    let samples = Arc::make_mut(field);
+    // Fading rooms show only current sight. Elsewhere the team keeps its map.
+    if room.sight.fade {
+        samples.fill(default());
+    }
+    for vision in &players {
+        for (combined, personal) in samples.iter_mut().zip(&vision.field) {
+            combined.level = combined.level.max(personal.level);
         }
+    }
+    for mut vision in &mut players {
+        vision.generation = vision.generation.wrapping_add(1);
+        vision.shared = Some((field.clone(), vision.generation));
     }
 }
 
 #[cfg(feature = "coop")]
 #[test]
 fn team_sight_can_be_switched_off_without_rewriting_personal_exploration() {
-    use super::{PlayerId, coop::Rules};
-    use bevy::ecs::system::RunSystemOnce;
+    use super::{PartyRules, PlayerId};
 
     let mut world = World::new();
+    let mut step = Schedule::default();
+    step.add_systems((update, share).chain());
     world.insert_resource(Room::test_grid(48, 25));
     world.init_resource::<Journey>();
+    world.init_resource::<PartyRules>();
     world.init_resource::<Time<Fixed>>();
     let host = world
         .spawn((PlayerId::HOST, Player::new(vec2(4., 4.))))
         .id();
     let guest = world.spawn((PlayerId(1), Player::new(vec2(44., 4.)))).id();
     let far = vec2(44., 6.);
-    world.run_system_once(update).unwrap();
+    step.run(&mut world);
     assert!(!world.get::<Vision>(host).unwrap().sees_unit(far));
-    world.insert_resource(Rules {
-        shared_sight: true,
-        ..default()
-    });
-    world.run_system_once(update).unwrap();
+    world.resource_mut::<PartyRules>().shared_sight = true;
+    step.run(&mut world);
     assert!(world.get::<Vision>(host).unwrap().sees_unit(far));
 
     world.despawn(guest);
     world.resource_mut::<Journey>().scene.at = [1, 0, 0];
-    world.run_system_once(update).unwrap();
+    step.run(&mut world);
     assert!(!world.get::<Vision>(host).unwrap().sees_unit(far));
     #[cfg(feature = "client")]
     let old_room = |world: &World| {
@@ -533,13 +565,17 @@ fn team_sight_can_be_switched_off_without_rewriting_personal_exploration() {
         )
     };
     #[cfg(feature = "client")]
-    assert_eq!(old_room(&world), 255);
-    world.resource_mut::<Rules>().shared_sight = false;
-    world.run_system_once(update).unwrap();
+    {
+        assert_eq!(old_room(&world), 255);
+        let saved = world.get::<Vision>(host).unwrap().snapshot([0; 3]).unwrap();
+        assert_eq!(saved.light[19 * 48 + 44], 0);
+    }
+    world.resource_mut::<PartyRules>().shared_sight = false;
+    step.run(&mut world);
     #[cfg(feature = "client")]
     assert_eq!(old_room(&world), 0);
     world.resource_mut::<Journey>().scene.at = [0; 3];
-    world.run_system_once(update).unwrap();
+    step.run(&mut world);
     assert!(!world.get::<Vision>(host).unwrap().sees_unit(far));
 }
 

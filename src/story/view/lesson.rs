@@ -4,10 +4,9 @@
 use super::{Canvas, Dialog, StoryState, UiFont, dialog};
 use crate::{
     catalog::{Catalog, Detail, Id},
-    motor::Player,
     options::GameOptions,
     pip_data::{Align, Field, PipData},
-    play::{Cue, ItemTaken, Journey},
+    play::{Cue, ItemTaken, Journey, save::Loaded},
     room::{Language, REFERENCE_HZ},
 };
 use bevy::prelude::*;
@@ -17,6 +16,7 @@ use std::collections::VecDeque;
 pub(crate) struct Lessons {
     queue: VecDeque<Id>,
     panel: Option<Popup>,
+    closing: Option<Entity>,
     elapsed: f32,
 }
 
@@ -47,31 +47,31 @@ impl Lessons {
         }
     }
 
-    pub(crate) fn dismiss(&mut self, commands: &mut Commands) {
+    pub(crate) fn dismiss(&mut self) {
         if self.elapsed >= 30.
             && let Some(panel) = self.panel.take()
         {
-            commands.entity(panel.entity).despawn();
+            self.closing = Some(panel.entity);
         }
     }
 }
 
-pub(super) fn collect(
+pub(crate) fn collect(
     mut lessons: ResMut<Lessons>,
     mut items: MessageReader<ItemTaken>,
-    new_player: Query<(), (Added<Player>, Without<crate::RemotePlayer>)>,
+    mut loaded: MessageReader<Loaded>,
     mut journey: ResMut<Journey>,
     (catalog, data): (Res<Catalog>, Res<PipData>),
     options: Res<GameOptions>,
-    mut commands: Commands,
 ) {
     // Leaving a trial can award the first copy of an artifact on arrival.
     // Only replacing the character discards pending discoveries.
-    if !new_player.is_empty() {
-        if let Some(panel) = lessons.panel {
-            commands.entity(panel.entity).despawn();
-        }
-        *lessons = default();
+    if loaded.read().any(|event| *event == Loaded::Campaign) {
+        let closing = lessons.panel.map(|panel| panel.entity).or(lessons.closing);
+        *lessons = Lessons {
+            closing,
+            ..default()
+        };
     }
     for item in items
         .read()
@@ -85,7 +85,13 @@ pub(super) fn collect(
             continue;
         }
         let lesson = &entry.lesson;
-        if !lesson.is_empty() && journey.campaign.triggers.insert(format!("mess_{lesson}")) {
+        if !lesson.is_empty()
+            && journey
+                .campaign
+                .write()
+                .triggers
+                .insert(format!("mess_{lesson}"))
+        {
             lessons.queue.push_back(item.id);
         }
     }
@@ -123,6 +129,9 @@ pub(super) fn display(
     (lang, catalog, server): (Res<Language>, Res<Catalog>, Res<crate::vector::Artwork>),
     mut sound: MessageWriter<Cue>,
 ) {
+    if let Some(panel) = lessons.closing.take() {
+        commands.entity(panel).despawn();
+    }
     let size = canvas.window.size();
     if size.min_element() <= 0. {
         return;
@@ -275,7 +284,6 @@ fn text(
 #[ignore = "requires the compiled inventory and pickup metadata"]
 fn disabling_lessons_preserves_first_pickup_and_artifact_discoveries() {
     use crate::catalog::Kind;
-    use crate::play::save::Loaded;
     let (catalog, data) = crate::content::test_game().test_inventory();
     let tool = catalog.find(Kind::Item, "screwdriver", 0).unwrap();
     let artifact = catalog.find(Kind::Item, "stat_tw", 0).unwrap();
@@ -296,14 +304,9 @@ fn disabling_lessons_preserves_first_pickup_and_artifact_discoveries() {
         count: 1,
         feet: Some(Vec2::ZERO),
     };
-    let actor = app.world_mut().spawn(Player::new(Vec2::ZERO)).id();
     app.update();
     app.world_mut().resource_mut::<GameOptions>().training = false;
-    // A return rune replaces the player's position on the same entity.
-    app.world_mut()
-        .entity_mut(actor)
-        .insert(Player::new(Vec2::X));
-    app.world_mut().write_message(Loaded);
+    app.world_mut().write_message(Loaded::Travel);
     app.world_mut().write_message(pickup(tool));
     app.world_mut().write_message(pickup(artifact));
     app.update();
@@ -314,9 +317,7 @@ fn disabling_lessons_preserves_first_pickup_and_artifact_discoveries() {
     }
     app.update();
     assert_eq!(app.world().resource::<Lessons>().queue, [artifact, tool]);
-    app.world_mut().despawn(actor);
-    app.world_mut().spawn(Player::new(Vec2::ZERO));
-    app.world_mut().write_message(Loaded);
+    app.world_mut().write_message(Loaded::Campaign);
     app.update();
     assert!(app.world().resource::<Lessons>().queue.is_empty());
 }

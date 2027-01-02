@@ -2,6 +2,7 @@
 //! observer still uses its own scan frequency, facing, range and line of sight.
 use super::*;
 
+use crate::room::Object;
 use avian2d::prelude::Rotation;
 use bevy::ecs::entity::EntityIndexMap;
 
@@ -103,6 +104,33 @@ pub(super) struct Population {
 }
 
 impl ResidentMark {
+    pub(crate) fn at(index: usize, obj: &Object, center: Vec2) -> Option<Self> {
+        Some(Self {
+            index,
+            generation: obj.generation(),
+            center,
+            half: Vec2::from(obj.size) * 0.5,
+            group: Group::of(obj)?,
+            vx: 0.,
+        })
+    }
+
+    /// Use the same stance for aiming and passive contact, even between rooms.
+    pub(crate) fn track(
+        mut self,
+        brain: &Brain,
+        stats: &Stats,
+        surfaces: &mut Vec<SlimeSurface>,
+    ) -> Self {
+        let size = self.half * 2.;
+        let feet = Brain::feet_at(self.center, size);
+        self.half = brain.stance_size(stats, size) * 0.5;
+        self.center = feet + Vec2::Y * self.half.y;
+        self.vx = brain.velocity.x;
+        surfaces.extend(SlimeSurface::of(self, brain, stats));
+        self
+    }
+
     // Companions enter the ordinary attack list only after drawing a response.
     fn attackable_by(self, group: Group, personal: bool) -> bool {
         (self.group != Group::Companions || personal) && group.can_attack(self.group, personal)
@@ -129,7 +157,7 @@ pub(crate) struct SlimeSurface {
 }
 
 impl SlimeSurface {
-    pub(crate) fn of(mark: ResidentMark, brain: &Brain, stats: &Stats) -> Option<Self> {
+    fn of(mark: ResidentMark, brain: &Brain, stats: &Stats) -> Option<Self> {
         (stats.slime && brain.can_make_contact(stats)).then(|| Self {
             source: mark.resident(),
             center: mark.center,
@@ -260,30 +288,18 @@ impl Population {
                 }
                 continue;
             }
-            let Some(group) = Group::of(obj) else {
+            let Some(mark) = ResidentMark::at(unit.prop.0, obj, unit.pos.0) else {
                 continue;
             };
             if !unit.brain.opponent_visible() {
-                self.index_resident(unit.prop.0, unit.entity, obj.generation(), group);
+                self.index_resident(mark.index, unit.entity, mark.generation, mark.group);
                 continue;
             }
             let stats = &data.entries[&obj.id].stats;
-            let feet = Brain::feet_at(unit.pos.0, obj.size.into());
-            let size = unit.brain.stance_size(stats, obj.size.into());
             if stats.rig == Rig::Vortex {
-                self.rotors.push((unit.prop.0, unit.pos.0, size.x));
+                self.rotors.push((mark.index, mark.center, obj.size[0]));
             }
-            let mark = ResidentMark {
-                generation: obj.generation(),
-                index: unit.prop.0,
-                group,
-                center: feet + Vec2::Y * size.y * 0.5,
-                half: size * 0.5,
-                vx: unit.brain.velocity.x,
-            };
-            if let Some(surface) = SlimeSurface::of(mark, unit.brain, stats) {
-                self.surfaces.push(surface);
-            }
+            let mark = mark.track(unit.brain, stats, &mut self.surfaces);
             self.add_resident(unit.entity, mark);
         }
         for (entity, prop, pos, hp, rotation) in mounts {
@@ -291,18 +307,8 @@ impl Population {
             if !obj.combat_target() || !hp.alive() {
                 continue;
             }
-            if let Some(group) = Group::of(obj) {
-                self.add_resident(
-                    entity,
-                    ResidentMark {
-                        generation: obj.generation(),
-                        index: prop.0,
-                        group,
-                        center: pos.0,
-                        half: Vec2::from(obj.size) * 0.5,
-                        vx: 0.,
-                    },
-                );
+            if let Some(mark) = ResidentMark::at(prop.0, obj, pos.0) {
+                self.add_resident(entity, mark);
             } else if obj.severed() {
                 self.fallen.push((
                     entity,
@@ -470,7 +476,7 @@ impl Population {
         if relation != Relation::Rival {
             return (index, relation);
         }
-        let switched = scan.is_some() && (brain.quarry != *target.id || target.vitals.health <= 0.);
+        let switched = scan.is_some() && (brain.quarry != *target.id || !target.vitals.active());
         if scan.is_some() {
             brain.quarry = *target.id;
         }
@@ -513,7 +519,7 @@ impl Population {
         if let Some(power) = &brain.power
             && let Some(held) = players
                 .iter()
-                .position(|p| p.vitals.health > 0. && power.pulling(p.entity))
+                .position(|p| p.vitals.active() && power.pulling(p.entity))
         {
             return held;
         }
@@ -521,7 +527,7 @@ impl Population {
             && let Some(owner) = companion_owner(id)
             && let Some(index) = players
                 .iter()
-                .position(|p| *p.id == owner && p.vitals.health > 0.)
+                .position(|p| *p.id == owner && p.vitals.active())
         {
             return index;
         }
@@ -547,7 +553,7 @@ impl Population {
                 .eye
                 .distance_squared(player_target(room, &p.player));
             (
-                p.vitals.health <= 0.,
+                !p.vitals.active(),
                 self.pacified(brain, id, &p.senses),
                 priority,
                 suspicion,

@@ -2,7 +2,7 @@
 //! changes which actions are available, never whether it can hurt the player.
 use super::*;
 use crate::{
-    creature::{Brain, CreatureData, EnemyLift, REACH, Senses, Stats},
+    creature::{Brain, CreatureData, EnemyLift, REACH, Senses, Species},
     pip_data::TossSpec,
     room::Object,
 };
@@ -46,7 +46,7 @@ pub(super) fn reveal(
     players: Query<(&Player, &Vitals)>,
 ) {
     for (actor, stats) in &players {
-        if stats.health <= 0. {
+        if !stats.active() {
             continue;
         }
         let mut perception = None;
@@ -208,21 +208,6 @@ pub(super) fn advance_fuse(left: &mut f32, frames: f32) -> bool {
 }
 
 impl Clock {
-    pub(super) fn mine_tripped(
-        &mut self,
-        frames: f32,
-        obj: &Object,
-        spec: &TossSpec,
-        near: impl FnOnce(&mut proximity::Scan) -> bool,
-    ) -> bool {
-        let feet = Vec2::from(obj.center) - Vec2::Y * obj.size[1] * 0.5;
-        self.mine
-            .check_with(frames, spec, feet, obj.mine_faction(), false, |scan| {
-                near(scan).then_some(proximity::Trip::Other)
-            })
-            .is_some()
-    }
-
     // Location.reactivate calls Mine.setNull on entry. The previous room
     // keeps scanning until then, with the same fuse and Light Step count.
     pub(super) fn for_return(mut self) -> Self {
@@ -246,31 +231,50 @@ impl Clock {
     /// An unarmed mine can still be destroyed by another charge.
     pub(in crate::play) fn step_offscreen(
         &mut self,
-        obj: &mut Object,
+        room: &mut Room,
+        index: usize,
         spec: &TossSpec,
         frames: f32,
+        near: impl FnOnce(&Room, &mut proximity::Scan) -> bool,
         sound: &mut impl FnMut(&str, f32),
     ) -> Option<burst::Burst> {
+        let obj = &room.objects[index];
         if obj.kind != Kind::Mine || obj.broken || !obj.enabled || !obj.spawns_entity() {
             return None;
         }
         let body = (Vec2::from(obj.center), Health(obj.hp));
-        self.step_mine(obj, spec, body, frames, sound)
+        let sense = |room: &Room, sensor: &mut proximity::Sensor, feet, faction| {
+            sensor
+                .check_with(frames, spec, feet, faction, false, |scan| {
+                    near(room, scan).then_some(proximity::Trip::Other)
+                })
+                .is_some()
+        };
+        self.step_mine(room, index, spec, body, frames, sense, sound)
     }
 
+    // Keep Bevy's change detection lazy: a scan alone does not modify the room.
     fn step_mine(
         &mut self,
-        obj: &mut Object,
+        mut room: impl std::ops::DerefMut<Target = Room>,
+        index: usize,
         spec: &TossSpec,
         (center, health): (Vec2, Health),
         frames: f32,
+        sense: impl FnOnce(&Room, &mut proximity::Sensor, Vec2, i32) -> bool,
         sound: &mut impl FnMut(&str, f32),
     ) -> Option<burst::Burst> {
+        let obj = &room.objects[index];
+        let feet = center - Vec2::Y * obj.size[1] * 0.5;
+        if health.alive() && !obj.opened {
+            if sense(&room, &mut self.mine, feet, obj.mine_faction()) {
+                room.objects[index].arm_countdown();
+            }
+            // Mine.activate changes state. The fuse starts on the next tick.
+            return None;
+        }
         let hazard = obj.hazard.as_ref().expect("compiled mine hazard");
         if health.alive() {
-            if !obj.opened {
-                return None;
-            }
             let (cue, finished) = self.advance(frames, hazard.delay);
             if cue && !spec.warning.is_empty() {
                 sound(&spec.warning, 1.);
@@ -284,7 +288,6 @@ impl Clock {
         // Keep the per-mine roll across visits and checkpoint restores.
         let seed = u64::from(crc32fast::hash(obj.code.as_bytes()));
         let roll = fastrand::Rng::with_seed(seed).f32();
-        let feet = center - Vec2::Y * obj.size[1] * 0.5;
         let blast = burst::Burst {
             area: spec.area,
             repeat: false,
@@ -299,7 +302,7 @@ impl Clock {
             effects,
         };
         // Retire the source before propagating the blast to adjacent mines.
-        obj.retire_mine(center);
+        room.objects[index].retire_mine(center);
         Some(blast)
     }
 }
@@ -361,38 +364,37 @@ pub(super) fn animate(
             continue;
         }
         let spec = &data.toss[&obj.id];
-        if !obj.opened && health.alive() {
-            let feet = pos.0 - Vec2::Y * obj.size[1] * 0.5;
-            let Some(trip) = clock.mine.check(
-                frames,
-                (&room, &residents),
-                spec,
-                feet,
-                obj.mine_faction(),
-                players.iter().any(|(.., f)| f.carried == Some(entity)),
-                players
-                    .iter()
-                    .filter(|(id, ..)| !story.controls(**id))
-                    .map(|(id, actor, stats, _)| (**id, &**actor, &**stats)),
-            ) else {
-                continue;
-            };
-            // Only a proximity trip binds the player to the mine's pin.
-            for (id, actor, stats, focus) in &mut players {
-                if trip == proximity::Trip::Player(**id) && obj.id == "zebmine" {
-                    stats.bind_chain(&data, actor, feet);
-                }
-                focus.end_interaction(entity);
-            }
-            room.objects[prop.0].arm_countdown();
-            // Mine.activate changes state. The fuse starts on the next tick.
-            continue;
-        }
         let Some(blast) = clock.step_mine(
-            &mut room.objects[prop.0],
+            room.reborrow(),
+            prop.0,
             spec,
             (pos.0, *health),
             frames,
+            |room, sensor, feet, faction| {
+                let Some(trip) = sensor.check(
+                    frames,
+                    (room, &residents),
+                    spec,
+                    feet,
+                    faction,
+                    players.iter().any(|(.., f)| f.carried == Some(entity)),
+                    players
+                        .iter()
+                        .filter(|(id, ..)| !story.controls(**id))
+                        .map(|(id, actor, stats, _)| (**id, &**actor, &**stats)),
+                ) else {
+                    return false;
+                };
+                // Only a proximity trip binds the player to the mine's pin.
+                for (id, actor, stats, focus) in &mut players {
+                    if trip == proximity::Trip::Player(**id) && room.objects[prop.0].id == "zebmine"
+                    {
+                        stats.bind_chain(&data, actor, feet);
+                    }
+                    focus.end_interaction(entity);
+                }
+                true
+            },
             &mut |key, volume| sound_at(&mut cues, pos.0, key, volume),
         ) else {
             continue;
@@ -478,29 +480,32 @@ fn a_departed_mine_finishes_its_fuse_or_chains_once_from_a_lethal_hit() {
     let mut mine = region
         .encounters
         .into_values()
-        .find(|o| o.kind == Kind::Mine)
+        .find(|o| o.kind == Kind::Mine && data.toss[&o.id].sensor > 0.)
         .unwrap();
     mine.hazard.as_mut().unwrap().delay = 15.;
     mine.center = [6., 3.];
     mine.opened = false;
     let spec = &data.toss[&mine.id];
     let mut clock = Clock::default();
-    let mut silent = |_: &str, _: f32| {};
-    assert!(
-        clock
-            .step_offscreen(&mut mine, spec, 15., &mut silent)
-            .is_none()
-    );
-    let mut chained = mine.clone();
     let mut zebra = mine.clone();
     zebra.hazard.as_mut().unwrap().damage_type = 4;
+    zebra.hp = 0.;
+    let mut room = Room::test_grid(8, 6);
+    room.objects = vec![mine.clone(), mine, zebra];
+    let step = |clock: &mut Clock, room: &mut Room, index, frames| {
+        clock.step_offscreen(room, index, spec, frames, |_, _| true, &mut |_, _| {})
+    };
+    // The scan can arm a mine but cannot also spend its fuse on this tick.
+    assert!(step(&mut clock, &mut room, 0, 60.).is_none());
+    assert!(room.objects[0].opened);
     let blast = Clock::default()
-        .step_mine(
-            &mut zebra,
+        .step_offscreen(
+            &mut room,
+            2,
             &data.toss["zebmine"],
-            (Vec2::ZERO, Health(0.)),
             1.,
-            &mut silent,
+            |_, _| false,
+            &mut |_, _| {},
         )
         .unwrap();
     let (fx, reach) = blast.feedback(&crate::creature::tests::arena(), &mut |cue, _| {
@@ -509,21 +514,14 @@ fn a_departed_mine_finishes_its_fuse_or_chains_once_from_a_lethal_hit() {
     let fx = fx.unwrap();
     assert!(fx.visual == TrapVisual::Flash);
     assert_eq!((fx.shake, reach), (25., 1500.));
-    mine.arm_countdown();
-    assert!(!clock.advance(10., 15.).1);
-    assert!(
-        clock
-            .step_offscreen(&mut mine, spec, 4., &mut silent)
-            .is_none()
-    );
-    let blast = clock
-        .step_offscreen(&mut mine, spec, 1., &mut silent)
-        .unwrap();
+    assert!(step(&mut clock, &mut room, 0, 14.).is_none());
+    let blast = step(&mut clock, &mut room, 0, 1.).unwrap();
     assert_eq!(
         blast.center,
-        proximity::blast_center(vec2(6., 3. - mine.size[1] * 0.5))
+        proximity::blast_center(vec2(6., 3. - room.objects[0].size[1] * 0.5))
     );
     let mut next = Clock::default();
+    let chained = &mut room.objects[1];
     // Poison cannot chain a charge. A fatal explosion can, even before
     // the second mine's own sensor has woken up.
     let stats = Vitals::new(data.physiology);
@@ -535,10 +533,11 @@ fn a_departed_mine_finishes_its_fuse_or_chains_once_from_a_lethal_hit() {
             ..blast
         };
         let effects = blast.hit_effects();
-        let attack = strike::Attack::new(&chained, kind, effects, data, &creatures);
+        let attack =
+            strike::Attack::against((chained, chained.hp), kind, effects, data, &creatures)
+                .unwrap();
         attack
             .roll(
-                chained.hp,
                 (blast.damage * effects.blast_scale(1.), Vec2::ZERO),
                 None,
                 None,
@@ -549,13 +548,12 @@ fn a_departed_mine_finishes_its_fuse_or_chains_once_from_a_lethal_hit() {
     assert_eq!(hit(7), 0.);
     assert!(!blast.hit_effects().credits_player());
     chained.hp = (chained.hp - hit(4)).max(0.);
-    let instant = next
-        .step_offscreen(&mut chained, spec, 1., &mut silent)
-        .unwrap();
+    let instant = step(&mut next, &mut room, 1, 1.).unwrap();
     assert_eq!(blast.damage, instant.damage);
-    for obj in [&mut mine, &mut chained] {
+    for index in 0..2 {
+        let obj = &room.objects[index];
         assert!(obj.broken && !obj.enabled && !obj.interactive && obj.hp == 0.);
-        assert!(clock.step_offscreen(obj, spec, 1., &mut silent).is_none());
+        assert!(step(&mut clock, &mut room, index, 1.).is_none());
     }
 }
 
@@ -583,7 +581,7 @@ impl Jaws {
         }
     }
 
-    pub(super) fn overlaps(&self, (at, size): (Vec2, Vec2)) -> bool {
+    fn overlaps(&self, (at, size): (Vec2, Vec2)) -> bool {
         (self.center - at)
             .abs()
             .cmple((self.size + size) * 0.5)
@@ -595,18 +593,31 @@ impl Jaws {
         tier > 1 && faction != 0 && !(self.rearmed && faction == proximity::PLAYER)
     }
 
-    pub(super) fn catches_resident(
+    // Check the standing box before looking up the species. Crouching only
+    // lowers the top, so only a crouched candidate needs a second probe.
+    pub(super) fn resident_at<'a>(
         &self,
         body: &Object,
+        center: Vec2,
         health: Health,
         brain: &Brain,
-        stats: &Stats,
-    ) -> bool {
-        body.enabled
-            && !body.broken
-            && health.alive()
-            && brain.accepts_box()
-            && self.catches(stats.faction_for(body), stats.acttrap)
+        data: &'a CreatureData,
+    ) -> Option<&'a Species> {
+        if !body.enabled
+            || body.broken
+            || !health.alive()
+            || !self.overlaps((center, body.size.into()))
+            || !brain.accepts_box()
+        {
+            return None;
+        }
+        let species = data.entries.get(&body.id)?;
+        let stats = &species.stats;
+        (self.catches(stats.faction_for(body), stats.acttrap)
+            && brain
+                .low_profile(stats)
+                .is_none_or(|low| self.overlaps(body.stance_bounds(center, Some(&low)))))
+        .then_some(species)
     }
 
     // Unit.udarUnit exchanges both axes before armor is applied. The
@@ -696,7 +707,7 @@ pub(super) fn step(
                 }
                 let actor = &player.actor;
                 let stats = &player.stats;
-                if actor.flying() || stats.health <= 0. || stats.trap_tier() == 0 {
+                if actor.flying() || !stats.active() || stats.trap_tier() == 0 {
                     continue;
                 }
                 let Some(amount) = spike_damage(
@@ -735,12 +746,9 @@ pub(super) fn step(
             .iter()
             .filter_map(|unit| {
                 let body = &room.objects[unit.prop.0];
-                if !jaws.overlaps(body.stance_bounds(unit.position.0, unit.low)) {
-                    return None;
-                }
-                let species = data.entries.get(&body.id)?;
-                jaws.catches_resident(body, *unit.health, unit.brain, &species.stats)
-                    .then_some((unit.prop.0, unit.entity, species))
+                let species =
+                    jaws.resident_at(body, unit.position.0, *unit.health, unit.brain, &data)?;
+                Some((unit.prop.0, unit.entity, species))
             })
             .min_by_key(|(index, ..)| *index);
         if let Some((_, entity, species)) = resident {
@@ -752,7 +760,7 @@ pub(super) fn step(
                 .iter_mut()
                 .filter(|(p, senses)| {
                     !out.story.controls(*p.id)
-                        && p.stats.health > 0.
+                        && p.stats.active()
                         && senses.accepts_box()
                         && jaws.overlaps(p.actor.bounds(&room))
                         && jaws.catches(proximity::PLAYER, p.stats.trap_tier())

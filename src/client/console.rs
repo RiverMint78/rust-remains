@@ -86,7 +86,7 @@ pub(super) fn install(app: &mut App) {
 }
 
 pub(super) fn install_view(app: &mut App) {
-    app.add_systems(Update, (setup, display.after(crate::hud::scale)).chain());
+    app.add_systems(Update, (setup, display).chain());
 }
 
 pub(crate) fn toggle(event: &WindowEvent) -> bool {
@@ -374,8 +374,7 @@ fn display(
     font: Res<UiFont>,
     mut single: Option<ResMut<Console>>,
     windows: Query<&Window>,
-    #[cfg(feature = "coop")] mut controls: Query<&mut super::duo::Controls>,
-    scale: Res<UiScale>,
+    #[cfg(feature = "coop")] mut controls: Query<&mut super::seat::Controls>,
     mut panels: Query<(
         &Prompt,
         &UiTargetCamera,
@@ -411,7 +410,9 @@ fn display(
         if !console.open {
             continue;
         }
-        let height = px(panel_height(window.height() / scale.0));
+        let height = px(panel_height(
+            window.height() / crate::hud::scale_factor(window.size()),
+        ));
         if node.height != height {
             node.height = height;
         }

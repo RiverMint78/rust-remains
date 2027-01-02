@@ -103,13 +103,15 @@ pub(super) fn activate_cells(
     commands: &mut Commands,
     rng: &mut fastrand::Rng,
 ) {
+    let region = &journey.land.region;
     let difficulty =
-        journey.campaign.runs.get(&room.region).map(|run| {
-            run.room_difficulty(room, journey.scene.at, journey.region.difficulty_per_row)
-        });
+        journey
+            .campaign
+            .read()
+            .run_difficulty(room, journey.scene.at, region.difficulty_per_row);
     release_cells(
         room,
-        &journey.region.encounters,
+        &region.encounters,
         difficulty,
         rng,
         |index, guard, timer| {
@@ -284,7 +286,7 @@ pub(super) fn resolve(
         } else {
             // Interact.alarm also opens robot pods. A raider's wall
             // panel uses alarm2 and only calls ordinary reinforcements.
-            activate_cells(&mut room, &journey, &mut commands, &mut rolls.0);
+            activate_cells(&mut room, &journey, &mut commands, &mut rolls.rng());
         }
     }
 }

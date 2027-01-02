@@ -50,18 +50,16 @@ pub(super) fn setup(commands: &mut Commands, camera: Entity) {
 }
 
 pub(super) fn update(
-    players: Query<
-        (
-            &crate::play::PlayerId,
-            &Player,
-            &Senses,
-            Option<&LocalMotion>,
-        ),
-        Without<crate::play::Downed>,
-    >,
+    players: Query<(
+        &crate::play::PlayerId,
+        &Player,
+        &Senses,
+        Option<&LocalMotion>,
+        &crate::play::Vitals,
+    )>,
     journey: Res<crate::play::Journey>,
     cameras: Query<(&Camera, &GlobalTransform, &PlayerView)>,
-    (ui, menu, story): (Res<UiScale>, Res<Menu>, Res<StoryState>),
+    (menu, story): (Res<Menu>, Res<StoryState>),
     (time, fixed): (Res<Time<Virtual>>, Res<Time<Fixed>>),
     (art, server): (Res<HudArt>, Res<Artwork>),
     mut widgets: Query<(
@@ -74,11 +72,13 @@ pub(super) fn update(
 ) {
     for (view, mut meter, mut node, mut visible, mut image) in &mut widgets {
         let (camera, transform, actors) = cameras.get(view.0).unwrap();
-        let Ok((&owner, actor, senses, predicted)) = players.get(actors.owner) else {
+        let Ok((&owner, actor, senses, predicted, stats)) = players.get(actors.owner) else {
             visible.set_if_neq(Visibility::Hidden);
             continue;
         };
-        let ratio = senses.indicator().filter(|_| !journey.in_combat(owner));
+        let ratio = senses
+            .indicator()
+            .filter(|_| stats.active() && !journey.in_combat(owner));
         let frame = meter.sample(ratio, time.elapsed_secs_f64());
         let Some(frame) = frame.filter(|_| {
             !menu.open_for(actors.seat) && story.for_actor(actors.seat).is_none_or(|s| s.hud)
@@ -102,7 +102,7 @@ pub(super) fn update(
         // Keep both tracks on one baseline. The tallest frame's lower edge
         // clears the head even when the camera scales the world below 1:1.
         let [_, top, _, height_max] = art.0["detected"];
-        let point = point / ui.0 - Vec2::Y * (top + height_max);
+        let point = point / super::camera_scale(camera) - Vec2::Y * (top + height_max);
         let next = rect(point.x + x, point.y + y, width, height);
         node.set_if_neq(next);
         if meter.frame != Some(frame) {

@@ -192,7 +192,7 @@ pub(super) struct Context<'a, 'w, 's> {
 
 impl Context<'_, '_, '_> {
     pub(super) fn active(&self) -> bool {
-        self.enabled && self.vitals.health > 0.
+        self.enabled && self.vitals.active()
     }
 
     pub(super) fn boss_target(&mut self, room: &Room, stats: &Stats, chance: f32) -> (Vec2, bool) {
@@ -713,7 +713,7 @@ impl Brain {
             observer.vision = match stats.rig {
                 Rig::Zebra => stats.vision * 1.3,
                 Rig::Alicorn if self.memory > 0 => 2.,
-                Rig::Alicorn if ctx.journey.alicorn_alarm => 1.5,
+                Rig::Alicorn if ctx.journey.land.alicorn_alarm => 1.5,
                 Rig::Alicorn => 0.7,
                 _ => stats.vision,
             };
@@ -744,7 +744,9 @@ impl Brain {
             let remembered =
                 stats.raider() && self.rival.is_none() && self.combat.remembers(detected, loud);
             if remembered {
-                ctx.journey.engage(self.quarry, stats.combat_track.as_ref());
+                ctx.journey
+                    .scene
+                    .engage(self.quarry, stats.combat_track.as_ref());
                 self.target = player_target(body.room, ctx.actor);
                 self.tracking = true;
             }
@@ -763,7 +765,12 @@ impl Brain {
                     self.memory = self.memory_limit() + 10;
                     if self.rival.is_none()
                         && !spec.alarm.is_empty()
-                        && ctx.journey.campaign.triggers.insert(spec.alarm.clone())
+                        && ctx
+                            .journey
+                            .campaign
+                            .write()
+                            .triggers
+                            .insert(spec.alarm.clone())
                     {
                         ctx.commands.write_message(StoryRequest::Script {
                             id: spec.alarm.clone(),
@@ -813,7 +820,7 @@ impl Brain {
                         stats.rig,
                         Rig::Normal | Rig::Zebra | Rig::Merc | Rig::Ranger | Rig::Encl
                     )
-                    && ctx.vitals.health > 0.
+                    && ctx.vitals.active()
                     && let Some(lift) = ctx.senses.carried
                     && lift.visible(
                         observer.center,
@@ -829,7 +836,7 @@ impl Brain {
                         // UnitRaider calls alarma on a levitated mine before
                         // choosing to escape or shoot at it.
                         if self.combat.patrolling() {
-                            self.alarm_guard(lift.center, ctx.journey.alicorn_alarm);
+                            self.alarm_guard(lift.center, ctx.journey.land.alicorn_alarm);
                         }
                         self.target = lift.center;
                         self.memory = self.memory_limit() + 10;
@@ -1215,7 +1222,7 @@ pub(super) fn resolve(
         let target = match &attack.source {
             Source::Touch(entity) | Source::Club(entity, _) => *entity,
             Source::Ranged(volley) => {
-                if !victims.iter().any(|(_, _, stats, _, _)| stats.health > 0.) {
+                if !victims.iter().any(|(_, _, stats, _, _)| stats.active()) {
                     continue;
                 }
                 volley.launch(
@@ -1234,7 +1241,7 @@ pub(super) fn resolve(
             continue;
         };
         let (player, stats, bag) = (&mut *actor, &mut *vitals, &mut *inventory);
-        if stats.health <= 0. {
+        if !stats.active() {
             continue;
         }
         let center = player.center(&room);

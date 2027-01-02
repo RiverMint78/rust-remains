@@ -284,7 +284,7 @@ fn a_vanished_attacker_no_longer_blocks_a_counterattack() {
     let guest = PlayerId(1);
     let host = PlayerId::HOST;
     brain.register_hit(Some(Offender::Player(guest)), Vec2::ZERO, Vec2::NEG_X);
-    brain.player_vanished(guest);
+    brain.player_left(guest, None);
     brain.register_hit(Some(Offender::Player(host)), Vec2::ZERO, Vec2::X);
     assert!(brain.target.x < 0.);
     assert!(brain.hostility.player(guest));

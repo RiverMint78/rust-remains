@@ -54,6 +54,7 @@ impl Room {
     }
 }
 
+#[derive(Clone)]
 pub struct ActiveEffect {
     pub id: String,
     pub seconds: f32,
@@ -101,7 +102,7 @@ impl Focus {
 // UnitPlayer.damage emits these per wound, before Pers changes capacity.
 // Several hits can share a fixed step. The HUD restarts one clip and the
 // player's speech cooldown accepts at most one remark in that interval.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct HurtFeedback {
     exposed: bool,
     critical: bool,
@@ -110,12 +111,11 @@ struct HurtFeedback {
     remark: bool,
 }
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub struct Vitals {
     pub name: String,
     pub appearance: crate::room::Appearance,
     pub difficulty: u8,
-    #[cfg(feature = "client")]
     pub(crate) previous_armor: Option<String>,
     pub effects: Vec<ActiveEffect>,
     /// Permanent while the story armor is on. It has no consumable timer.
@@ -153,6 +153,7 @@ pub struct Vitals {
     // A depleted organ can incapacitate a living player. Hold the remaining
     // HP fraction through the death animation, including changes of max HP.
     emergency: Option<f32>,
+    pub(crate) downed: Option<Downed>,
     rescue: equipment::Rescue,
     hurt: HurtFeedback,
     powered: Option<equipment::ArmorPower>,
@@ -225,6 +226,11 @@ pub(crate) fn carried(
 impl Vitals {
     pub(crate) const MAX_MANA: f32 = 1000.;
 
+    // A cliff rescue keeps HP, and resurrection restores it before the player stands up.
+    pub(crate) fn active(&self) -> bool {
+        self.health > 0. && self.downed.is_none()
+    }
+
     pub(crate) fn can_attack(&self) -> bool {
         self.bonuses.value("atkPoss", 1.) > 0.
     }
@@ -276,7 +282,6 @@ impl Vitals {
             name: String::new(),
             appearance: default(),
             difficulty: 2,
-            #[cfg(feature = "client")]
             previous_armor: None,
             effects: Vec::new(),
             pets: default(),
@@ -306,6 +311,7 @@ impl Vitals {
             heal_mult: rules.heal_mult,
             medical: false,
             emergency: None,
+            downed: None,
             rescue: default(),
             hurt: default(),
             powered: None,
@@ -1022,7 +1028,7 @@ pub(super) fn compulsion(
         }
         if room.base
             || story.for_actor(id).is_some_and(StoryState::input_blocked)
-            || stats.health <= 0.
+            || !stats.active()
             || !stats.forced_attack()
         {
             controls.compulsion = None;
@@ -1063,19 +1069,58 @@ pub(crate) struct ExperienceFeedback<'w> {
     sounds: MessageWriter<'w, Cue>,
 }
 
-pub(super) fn award(
-    pip: Res<PipData>,
-    room: Res<Room>,
-    mut players: Query<(&PlayerId, &Player, &mut Vitals, &mut Focus)>,
-    mut rewards: MessageReader<Experience>,
-    mut feedback: ExperienceFeedback,
-) {
-    // Quest and defeat events are room rewards. Grant each once to each
-    // participant, but emit floating numbers and announcements only once.
-    for reward in rewards.read() {
-        for (&id, actor, mut stats, mut focus) in &mut players {
-            feedback.grant((id, actor, &mut stats, &mut focus), &pip, &room, reward);
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct Recipients<'w, 's> {
+    pip: Res<'w, PipData>,
+    players: Query<
+        'w,
+        's,
+        (
+            &'static PlayerId,
+            &'static Player,
+            &'static mut Vitals,
+            &'static mut Focus,
+        ),
+    >,
+    feedback: ExperienceFeedback<'w>,
+}
+
+impl Recipients<'_, '_> {
+    fn grant(&mut self, room: &Room, reward: Experience) {
+        for (&id, actor, mut stats, mut focus) in &mut self.players {
+            self.feedback.grant(
+                (id, actor, &mut stats, &mut focus),
+                &self.pip,
+                room,
+                &reward,
+            );
         }
+    }
+}
+
+pub(super) fn award(
+    room: Res<Room>,
+    mut rewards: ResMut<Messages<Experience>>,
+    mut recipients: Recipients,
+) {
+    for reward in rewards.drain() {
+        recipients.grant(&room, reward);
+    }
+}
+
+#[cfg(feature = "coop")]
+pub(super) fn award_shared(
+    (InRef(room), InRef(amounts)): (InRef<Room>, InRef<[u32]>),
+    mut recipients: Recipients,
+) {
+    for &amount in amounts {
+        recipients.grant(
+            room,
+            Experience {
+                amount,
+                center: None,
+            },
+        );
     }
 }
 
@@ -1094,16 +1139,14 @@ impl ExperienceFeedback<'_> {
         let (granted, learned) = stats
             .progress
             .gain_with(reward.amount, Some(&pip.progression));
-        if owner == PlayerId::HOST {
-            self.numbers.write(CombatNumber {
-                kind: NumberKind::Experience,
-                center: reward
-                    .center
-                    .unwrap_or_else(|| actor.feet + Vec2::Y * actor.height(room)),
-                amount: reward.amount as f32,
-                time: self.time.elapsed_secs_f64(),
-            });
-        }
+        self.numbers.write(CombatNumber {
+            kind: NumberKind::Experience(owner),
+            center: reward
+                .center
+                .unwrap_or_else(|| actor.feet + Vec2::Y * actor.height(room)),
+            amount: reward.amount as f32,
+            time: self.time.elapsed_secs_f64(),
+        });
         if stats.progress.level != old_level {
             stats.recalculate(pip);
             self.levels.write(LevelUp {
@@ -1523,7 +1566,7 @@ impl<'a> Protection<'a> {
         }
         // UnitPlayer.damage handles the EMP timer, crystal, inventory,
         // armor wear and pinok before Unit.damage checks invulner.
-        if self.control_locked {
+        if self.control_locked || victim.downed.is_some() {
             return ResolvedHit {
                 wound: Wound::Blocked,
                 armor: 0.,
@@ -1630,7 +1673,7 @@ pub(super) fn advance(
     let pulse = now.fract() < f64::from(frames);
     if pulse
         && players.iter().any(|(_, id, _, _, stats)| {
-            stats.health > 0. && (*id != PlayerId::HOST || story.defeat <= 0.)
+            stats.active() && (*id != PlayerId::HOST || story.defeat <= 0.)
         })
     {
         environment.refresh(&room);
@@ -1641,7 +1684,7 @@ pub(super) fn advance(
         }
     }
     for (entity, &id, actor, mut bag, mut stats) in &mut players {
-        if story.defeat > 0. && id == PlayerId::HOST {
+        if stats.downed.is_some() || (story.defeat > 0. && id == PlayerId::HOST) {
             continue;
         }
         let locked = story.controls(id);

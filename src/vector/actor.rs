@@ -51,7 +51,7 @@ impl Motion {
     ) -> Result<crate::play::CastOrigins, String> {
         let pivot = super::scene::HORN_PIVOT;
         let tip = vello::kurbo::Point::new(-54.5, -64.1);
-        let mut origins = crate::play::CastOrigins::default();
+        let mut origins = std::collections::BTreeMap::new();
         for (&clip, nodes) in &self.horn {
             let mut track = Vec::with_capacity(nodes.len());
             for &node in nodes {
@@ -70,9 +70,9 @@ impl Motion {
                     vec2(y.x as f32, -y.y as f32) / TILE,
                 ]);
             }
-            origins.0.insert(clip, track);
+            origins.insert(clip, track);
         }
-        Ok(origins)
+        Ok(origins.into())
     }
 
     pub(crate) fn index(library: &Library) -> Result<Self, String> {

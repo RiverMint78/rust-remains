@@ -13,7 +13,8 @@ pub fn local_players(players: usize) -> impl Plugin {
 pub(crate) fn install(app: &mut App) {
     app.add_systems(FixedFirst, transmit).add_systems(
         FixedLast,
-        capture
+        (|story: Res<StoryState>| story.game_over())
+            .pipe(capture)
             .pipe(acknowledge)
             .run_if(snapshot_due)
             .after(finish_step),
@@ -49,9 +50,13 @@ fn transmit(mut seats: Query<(&mut Client, &mut Inbox)>) {
     }
 }
 
-fn snapshot_due(clients: Query<(&Client, &Inbox)>, game: Res<Session>) -> bool {
+fn snapshot_due(
+    clients: Query<(&Client, &Inbox)>,
+    game: Res<Session>,
+    story: Res<StoryState>,
+) -> bool {
     clients.iter().any(|(client, inbox)| {
-        game.ended
+        story.game_over()
             || inbox.visit != client.avatar().visit
             || game.tick - client.state().tick >= 2 * BATCH
     })
@@ -60,10 +65,10 @@ fn snapshot_due(clients: Query<(&Client, &Inbox)>, game: Res<Session>) -> bool {
 fn acknowledge(
     In(state): In<Arc<Snapshot>>,
     mut clients: Query<&mut Client>,
-    handover: Option<Res<journey::active::Handover>>,
+    campaign: Option<Res<journey::active::CampaignStep>>,
 ) {
     for mut client in &mut clients {
-        if client.seat() != PlayerId::HOST || handover.is_none() {
+        if client.seat() != PlayerId::HOST || !campaign.as_ref().is_some_and(|s| s.departing()) {
             // An arriving guest may have been sampled in its old room at
             // this same tick. The local room now owns the seat.
             client.reconcile(state.clone());

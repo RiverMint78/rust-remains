@@ -328,10 +328,13 @@ impl Sources<'_, '_> {
         &self,
         body: Entity,
         story: Option<&StoryState>,
+        downed: Option<crate::play::Downed>,
         strength: f32,
         lift: Option<&EnemyLift>,
     ) -> Option<(Aura, Transform)> {
-        let death = story.map_or(Vec2::ZERO, |s| vec2(s.defeat_light(), s.defeat_opacity()));
+        let death = downed
+            .or_else(|| story.and_then(StoryState::defeat_clock))
+            .map_or(Vec2::ZERO, crate::play::Downed::light);
         // UnitPlayer.setFilters replaces the self-levitation glow on capture.
         let effect = if death.x > 0. {
             Effect::Defeat(death)
@@ -520,7 +523,13 @@ fn follow(
                 let shielded = stats.effects.iter().any(|active| active.id == "bloodinv");
                 let strength = if shielded { 1. } else { player.magic_glow };
                 sources
-                    .actor_glow(avatar.body, story.for_actor(id), strength, lifted)
+                    .actor_glow(
+                        avatar.body,
+                        story.for_actor(id),
+                        stats.downed,
+                        strength,
+                        lifted,
+                    )
                     .map(|(mut aura, pose)| {
                         aura.blood_shield = f32::from(shielded);
                         (aura, pose)

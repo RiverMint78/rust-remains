@@ -105,14 +105,7 @@ impl Plugin for BreakablePlugin {
             );
         #[cfg(feature = "client")]
         app.add_message::<visual::Impact>()
-            .add_message::<DoorBreak>()
-            .init_resource::<visual::View>()
-            .add_systems(
-                Update,
-                (visual::effects, visual::foreground, visual::move_debris)
-                    .chain()
-                    .run_if(resource_exists::<crate::client::RoomArt>),
-            );
+            .add_message::<DoorBreak>();
     }
 }
 
@@ -460,9 +453,16 @@ pub(crate) use visual::{Flash as TileFlash, Impact as TileImpact, reset_marks};
 
 #[cfg(feature = "client")]
 mod visual;
+#[cfg(all(feature = "client", feature = "coop"))]
+pub(crate) use visual::carry_marks;
 #[cfg(feature = "client")]
 pub(crate) fn install_view(app: &mut App) {
-    app.add_systems(Startup, visual::load);
+    app.init_resource::<visual::View>()
+        .add_systems(Startup, visual::load)
+        .add_systems(
+            Update,
+            (visual::effects, visual::foreground, visual::move_debris).chain(),
+        );
 }
 
 #[cfg(test)]
@@ -608,6 +608,7 @@ mod tests {
         let (mut journey, current) =
             Journey::enter(crate::content::test_land("surf"), None).unwrap();
         let (&at, room) = journey
+            .land
             .region
             .rooms
             .iter_mut()
@@ -634,7 +635,7 @@ mod tests {
         room.set_door(hatch, true);
         let saved = JourneySave::snapshot_on_entry(&base, &journey, &current, &default()).unwrap();
         let (mut loaded, _, _, _) = saved.restore(base, catalog, pip).unwrap();
-        let room = loaded.region.rooms.get_mut(&at).unwrap();
+        let room = loaded.land.region.rooms.get_mut(&at).unwrap();
         assert!(room.objects[hatch].opened);
         room.set_door(hatch, false);
         for x in bounds.min.x..bounds.max.x {

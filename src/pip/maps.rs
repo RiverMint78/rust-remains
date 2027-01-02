@@ -1,6 +1,9 @@
 //! PipPageInfo map navigation in logical (unscaled) panel pixels.
 use super::*;
 
+#[cfg(feature = "coop")]
+pub(super) mod party;
+
 pub(super) struct Viewport {
     zoom: i8,
     pan: Vec2,
@@ -62,6 +65,18 @@ pub(super) struct Panel;
 pub(super) struct Terrain {
     player: Vec2,
     size: Vec2,
+    min: IVec2,
+    cell: IVec2,
+}
+
+impl Terrain {
+    fn origin(&self, [x, y, _]: RoomKey) -> IVec2 {
+        (ivec2(x, y) - self.min) * self.cell
+    }
+
+    fn point(&self, at: RoomKey, room: &Room, center: Vec2) -> Vec2 {
+        self.origin(at).as_vec2() + vec2(center.x, room.rows as f32 - center.y)
+    }
 }
 
 #[derive(Component, Clone, Copy)]
@@ -80,7 +95,7 @@ pub(super) fn allowed(room: &Room, at: RoomKey) -> bool {
 }
 
 impl Menu {
-    pub(super) fn local_map(&self) -> bool {
+    pub(crate) fn local_map(&self) -> bool {
         self.open && self.showing(Section::Journal) && self.journal.tab == journal::Tab::Local
     }
 
@@ -240,12 +255,12 @@ pub(super) fn populate(
         panels.single().ok()
     };
     let Some(panel) = panel else { return };
-    let Some((player, vision)) = selected(players, m.actor) else {
+    let Some((player, vision)) = m.actor(players) else {
         return;
     };
     let rooms = || {
         std::iter::once((journey.scene.at, room.as_ref()))
-            .chain(journey.region.rooms.iter().map(|(at, r)| (*at, r)))
+            .chain(journey.land.region.rooms.iter().map(|(at, r)| (*at, r)))
             .filter(|(at, r)| at[2] == 0 && r.trial.is_none())
     };
     let [x, y, _] = journey.scene.at;
@@ -264,17 +279,21 @@ pub(super) fn populate(
     };
     let live = props.iter().map(|(p, v)| (p.0, v.0)).collect();
     let resting = std::collections::HashMap::new();
-    let origin = |[x, y, _]: RoomKey| (ivec2(x, y) - min) * cell;
+    let mut terrain = Terrain {
+        player: Vec2::ZERO,
+        size: size.as_vec2(),
+        min,
+        cell,
+    };
+    terrain.player = terrain.point(journey.scene.at, &room, player.center(&room));
     for (at, r) in rooms() {
         let positions = if at == journey.scene.at {
             &live
         } else {
             &resting
         };
-        floor.paint(r, at, origin(at), vision, &journey, positions);
+        floor.paint(r, at, terrain.origin(at), vision, &journey, positions);
     }
-    let center = player.center(&room);
-    let at = origin(journey.scene.at).as_vec2() + vec2(center.x, room.rows as f32 - center.y);
     let mut texture = Image::new(
         Extent3d {
             width: size.x as u32,
@@ -289,10 +308,7 @@ pub(super) fn populate(
     texture.sampler = ImageSampler::nearest();
     commands.entity(panel).with_children(|parent| {
         parent.spawn((
-            Terrain {
-                player: at,
-                size: size.as_vec2(),
-            },
+            terrain,
             ImageNode {
                 image_mode: bevy::ui::widget::NodeImageMode::Stretch,
                 ..ImageNode::new(images.add(texture))

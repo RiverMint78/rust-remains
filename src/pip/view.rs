@@ -204,21 +204,12 @@ impl Stage {
         }
     }
 
-    pub(super) fn resize(&mut self, size: Vec2, dpi: f32, shared: Option<f32>) -> bool {
-        if size.min_element() <= 0.
-            || (self.size == size
-                && self.dpi == dpi
-                && shared.is_none_or(|ui| self.unit == self.scale / ui))
-        {
+    pub(super) fn resize(&mut self, size: Vec2, dpi: f32) -> bool {
+        if size.min_element() <= 0. || (self.size == size && self.dpi == dpi) {
             return false;
         }
         *self = Self::fit(size);
         self.dpi = dpi;
-        // The other window can change Bevy's scale without resizing this one.
-        // Keep this player's pointer and authored coordinates in local pixels.
-        if let Some(ui) = shared {
-            self.unit = self.scale / ui;
-        }
         true
     }
 
@@ -282,20 +273,6 @@ impl Stage {
             ..default()
         }
     }
-}
-
-#[test]
-fn shared_hud_resizing_keeps_the_other_pip_page_under_its_pointer() {
-    let size = vec2(1920., 1080.);
-    let mut stage = Stage::fit(size);
-    let point = vec2(650., 327.);
-    let pointer = stage.pixel(point);
-    assert!(stage.resize(size, 1., Some(0.75)));
-    assert_eq!(stage.point(pointer), point);
-    let drawn = (stage.origin / stage.scale + point) * stage.unit * 0.75;
-    assert!(drawn.distance(pointer) < 0.001);
-    assert!(!stage.resize(size, 1., Some(0.75)));
-    assert!(stage.resize(size, 1., Some(1.)));
 }
 
 #[test]
@@ -1530,7 +1507,7 @@ pub(super) fn draw(
     actor: Query<(Ref<Inventory>, &Vitals)>,
     mut portraits: crate::client::title::PortraitView,
 ) {
-    let Some((bag, stats)) = selected(actor, m.actor) else {
+    let Some((bag, stats)) = m.actor(actor) else {
         return;
     };
     let bag_changed = bag.is_changed();
@@ -1762,7 +1739,7 @@ pub(super) fn inspect(
         portraits.clear();
         return;
     }
-    let Some((bag, stats)) = selected(actor, m.actor) else {
+    let Some((bag, stats)) = m.actor(actor) else {
         return;
     };
     for (entity, mut panel) in &mut panels {

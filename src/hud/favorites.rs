@@ -116,7 +116,6 @@ pub(super) fn visibility(
     mut views: Query<(&ViewOf, &PlayerView, &mut Overview)>,
     windows: Query<(&Window, &ViewButtons)>,
     readouts: Readouts,
-    ui: Res<UiScale>,
     options: Res<crate::options::GameOptions>,
     hud: super::PipDisplay,
     (players, lessons): (Query<(&PlayerId, &Sats, &Vitals, &Selector)>, Res<Lessons>),
@@ -131,9 +130,15 @@ pub(super) fn visibility(
         };
         let edge = options.show_favorites
             && !selector.showing_ammo()
-            && input
-                .cursor
-                .is_some_and(|p| free_edge(p, window, ui.0, &readouts, seat));
+            && input.cursor.is_some_and(|p| {
+                free_edge(
+                    p,
+                    window,
+                    super::scale_factor(window.size()),
+                    &readouts,
+                    seat,
+                )
+            });
         overview.set_if_neq(Overview(
             actors.operator == actors.owner
                 && (edge || selector.showing_gear())

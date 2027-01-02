@@ -140,11 +140,11 @@ impl Brain {
         room: &Room,
         center: Vec2,
         obj: &Object,
-        remains: Option<Vec2>,
+        remains: Option<&Remains>,
         species: &CreatureData,
     ) -> bool {
         let (size, stats) = match remains {
-            Some(size) => (size, None),
+            Some(body) => (body.size, None),
             None => (obj.size.into(), Some(&species.entries[&obj.id].stats)),
         };
         self.resident_body(room, center, size, stats).wet

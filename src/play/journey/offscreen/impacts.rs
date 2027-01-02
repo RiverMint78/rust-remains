@@ -12,7 +12,7 @@ impl Targets<'_> {
         for (&source, (velocity, _, fall)) in &mut boxes {
             // The damage sample is shared by this box's contacts. Momentum
             // changes after each hit, just as it does in the live room.
-            let speed2 = velocity.length_squared() / SPEED_UNIT.powi(2);
+            let speed2 = boxes::impact_speed2(velocity.0);
             let body = &self.room.objects[source];
             let slow = speed2 < crate::creature::BOX_DAMAGE_SPEED2;
             if (slow && fall.launch_overlaps.is_empty())
@@ -36,10 +36,10 @@ impl Targets<'_> {
                 body.body_contact(shape, center, rotation, at, size)
                     .is_some()
             };
-            fall.launch_overlaps.retain(|&index| {
-                self.bounds(index, data, strike::HitArea::Body)
-                    .is_some_and(|(at, size)| overlaps(at, size))
-            });
+            fall.update_overlaps(
+                |index| self.bounds(index, data, strike::HitArea::Body),
+                overlaps,
+            );
             if slow {
                 continue;
             }
@@ -64,15 +64,14 @@ impl Targets<'_> {
                 let Some(spec) = data.entries.get(&obj.id) else {
                     continue;
                 };
-                let stats = &spec.stats;
                 let alive = obj.hp > 0.;
-                if alive && fall.lifter.map(Lifter::faction) == Some(stats.faction_for(obj)) {
+                if boxes::friendly_throw(fall.lifter, obj, &spec.stats, alive) {
                     continue;
                 }
-                let before = brain.map_or(Vec2::ZERO, Brain::velocity);
                 let (raw, after) =
-                    stats.collide_box(brain, alive, body.mass, speed2, &mut velocity.0);
-                hits.push((index, raw, after - before, fall.finish_impact()));
+                    spec.stats
+                        .collide_box(brain, alive, body.mass, speed2, &mut velocity.0);
+                hits.push((index, raw, after, fall.finish_impact()));
             }
         }
         self.motion.boxes = boxes;

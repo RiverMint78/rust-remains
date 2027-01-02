@@ -131,12 +131,12 @@ pub(in crate::play) fn room_edges(
             if let Some(health) = health {
                 room.objects[prop.0].hp = health.0;
             }
-            let scale = (journey.room_difficulty(&room, &data), journey.loot_limit());
-            let (mut collector, recipient) = loot::recover_at(
-                &mut players,
-                #[cfg(feature = "coop")]
-                loot::Pit::Here(&room, at),
-                #[cfg(feature = "coop")]
+            let scale = (
+                journey.room_difficulty(&room, &data),
+                journey.land.loot_limit(),
+            );
+            let (mut collector, recipient) = players.recover_at(
+                Some((&room, at)),
                 |id| fall.lifter.and_then(Lifter::player) == Some(id),
                 (&mut rolls, &data, &catalog),
             );
@@ -144,11 +144,11 @@ pub(in crate::play) fn room_edges(
                 &mut room,
                 prop.0,
                 scale,
-                &mut journey.campaign.book_drops,
+                &mut journey.campaign.write().book_drops,
                 &mut collector,
                 recipient,
             );
-            for mut p in &mut players {
+            for mut p in &mut players.here {
                 p.focus.forget(entity);
             }
             commands.entity(entity).despawn();

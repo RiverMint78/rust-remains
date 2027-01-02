@@ -12,7 +12,6 @@ mod trap;
 mod work;
 use work::Subject;
 pub(super) use work::WorkAction;
-#[cfg(feature = "client")]
 pub(crate) use work::WorkLayer;
 
 impl Prop {
@@ -101,14 +100,14 @@ impl Object {
         // once before it can act as the return point for the next visit.
         if self.kind != Kind::Checkpoint
             || !self.opened
-            || self.main && journey.scene.at == journey.region.start
+            || self.main && journey.scene.at == journey.land.region.start
         {
             return false;
         }
-        journey.checkpoint != Some((journey.scene.at, self.checkpoint_feet()))
+        journey.land.checkpoint != Some((journey.scene.at, self.checkpoint_feet()))
     }
 
-    pub(crate) fn checkpoint_destination<'a>(&self, journey: &'a Journey) -> Option<&'a str> {
+    pub(crate) fn checkpoint_destination(&self, journey: &Journey) -> Option<String> {
         if !self.visible_checkpoint()
             || self.triggered
             || !self.opened
@@ -121,12 +120,13 @@ impl Object {
         {
             return None;
         }
+        let game = journey.campaign.read();
         if self.main {
-            journey.campaign.expedition.as_deref()
-        } else if journey.campaign.triggers.contains("noreturn") {
+            game.expedition.clone()
+        } else if game.triggers.contains("noreturn") {
             None
         } else {
-            journey.campaign.base.as_deref()
+            game.base.clone()
         }
     }
 
@@ -258,6 +258,30 @@ impl TargetBodyItem<'_, '_> {
 
 type ActorBody = (&'static Resistance, Option<&'static crate::creature::Brain>);
 pub(super) type Props<'w, 's> = Query<'w, 's, (Entity, TargetBody, Option<ActorBody>)>;
+
+impl Player {
+    pub(super) fn interaction_eye(&self, room: &Room) -> Vec2 {
+        self.feet + Vec2::Y * self.height(room) * 0.75
+    }
+}
+
+impl Room {
+    pub(super) fn action_visible(
+        &self,
+        stats: &Vitals,
+        eye: Vec2,
+        center: Vec2,
+        prop: Option<usize>,
+        lifting: bool,
+    ) -> bool {
+        // Mastery bypasses cover for Q and ordinary props, not E on loot or entrances.
+        let target = if lifting { None } else { prop };
+        let through_cover = !self.port_off
+            && stats.bonuses.value("telemaster", 0.) > 0.
+            && (lifting || target.is_some_and(|i| self.objects[i].all_action != "comein"));
+        through_cover || self.line_open_to(eye, center, target)
+    }
+}
 
 impl Vitals {
     // Pers.teleDist is stored in squared stage pixels, including perk bonuses.
@@ -641,7 +665,7 @@ pub(super) fn interact(
     for mut p in &mut players {
         // Suppressed input alone keeps a timed action alive under cover.
         // A downed player must release both the object and the reservation.
-        if p.vitals.health <= 0. {
+        if !p.vitals.active() {
             p.focus.interrupt();
             continue;
         }
@@ -851,7 +875,7 @@ fn interact_one(
         let (hit, near) = pick_at(room, cursor, attempt)?;
         // Nearby candidates are lift-only. A direct E press is spent even
         // if the target is reserved or the line check fails.
-        let eye = actor.feet + Vec2::Y * actor.height(room) * 0.75;
+        let eye = actor.interaction_eye(room);
         if near
             && (cursor.distance_squared(actor.center(room)) > stats.tele_range_squared()
                 || !room.line_open(eye, cursor))
@@ -871,12 +895,7 @@ fn interact_one(
         if grab.is_none() && !use_now {
             return None;
         }
-        // Mastery bypasses cover for Q and ordinary props, not E on loot or entrances.
-        let target = if grab.is_some() { None } else { hit.prop };
-        let through_cover = !room.port_off
-            && stats.bonuses.value("telemaster", 0.) > 0.
-            && (grab.is_some() || target.is_some_and(|i| room.objects[i].all_action != "comein"));
-        if !through_cover && !room.line_open_to(eye, hit.center, target) {
+        if !room.action_visible(stats, eye, hit.center, hit.prop, grab.is_some()) {
             focus.notify("info/noVisible");
             return None;
         }
@@ -913,6 +932,7 @@ fn interact_one(
                 && obj.script_on_touch
                 && journey
                     .campaign
+                    .write()
                     .triggers
                     .insert(format!("touch/{}", obj.script))
             {
@@ -1040,14 +1060,15 @@ fn interact_one(
             false
         }
         WorkAction::Lock(LockAccess::Attempt(skill)) => {
-            let outcome = unlock(&mut obj.lock, skill, stats, bag, catalog, &mut tick.rolls.0);
+            let mut rng = tick.rolls.rng();
+            let outcome = unlock(&mut obj.lock, skill, stats, bag, catalog, &mut rng);
             outcome.report(obj.lock.kind, foot, focus);
             match outcome {
                 lock::Outcome::Opened => obj.activates_after_unlock(),
                 lock::Outcome::Discharged => {
                     let difficulty = journey.room_difficulty(room, &tick.data);
                     let power = room.objects[index].lock.discharge_power(difficulty);
-                    let voltage = power * (0.8 + tick.rolls.0.f32() * 0.4);
+                    let voltage = power * (0.8 + rng.f32() * 0.4);
                     let gear = health::Protection::equipped(bag, catalog, &tick.data);
                     electrical::discharge(
                         commands,
@@ -1061,7 +1082,7 @@ fn interact_one(
                     false
                 }
                 lock::Outcome::Jammed if obj.all_action == "robocell" => {
-                    super::traps::activate_cells(room, journey, commands, &mut tick.rolls.0);
+                    super::traps::activate_cells(room, journey, commands, &mut rng);
                     false
                 }
                 _ => false,

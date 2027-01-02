@@ -29,28 +29,29 @@ pub(crate) fn install(app: &mut App) {
             .run_if(resource_exists::<Room>)
             .run_if(resource_exists::<Content>),
     );
-    #[cfg(feature = "client")]
-    if app.world().contains_resource::<AssetServer>() {
-        app.register_required_components::<Flight, crate::client::PreviousPose>()
-            .register_required_components::<Ally, crate::client::PreviousPose>();
-        app.add_systems(
-            Update,
-            (
-                view::bind,
-                view::draw
-                    .after(view::bind)
-                    .before(crate::pulse::RenderPulse),
-            ),
-        )
-        .add_systems(
-            FixedUpdate,
-            view::sleep.run_if(any_with_component::<view::Patient>),
-        );
-    }
 }
 
-#[derive(Component)]
-struct Flight {
+#[cfg(feature = "client")]
+pub(super) fn install_view(app: &mut App) {
+    app.register_required_components::<Flight, crate::client::PreviousPose>()
+        .register_required_components::<Ally, crate::client::PreviousPose>();
+    app.add_systems(
+        Update,
+        (
+            view::bind,
+            view::draw
+                .after(view::bind)
+                .before(crate::pulse::RenderPulse),
+        ),
+    )
+    .add_systems(
+        FixedUpdate,
+        view::sleep.run_if(any_with_component::<view::Patient>),
+    );
+}
+
+#[derive(Component, Clone)]
+pub(crate) struct Flight {
     start: Vec2,
     destination: Vec2,
     duration: f32,
@@ -63,8 +64,8 @@ pub(crate) struct Intangible;
 
 /// UnitNPC.npcFun turns once on activation. The pose lasts for this visit
 /// without changing the room's authored direction.
-#[derive(Component)]
-struct Greeting(i8);
+#[derive(Component, Clone)]
+pub(crate) struct Greeting(i8);
 
 impl Content {
     pub(crate) fn greet(&self, id: &str, dx: f32, entity: Entity, commands: &mut Commands) {
@@ -100,7 +101,7 @@ fn residents_turn_once_on_greeting_unless_the_speaker_is_fixed() {
 // UnitNPC.show reveals the body and weapon until the room is reloaded.
 // It does not re-enable the hidden NPC's interaction or change quest flags.
 #[cfg(feature = "client")]
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct Revealed(f64);
 
 #[cfg(feature = "client")]
@@ -113,31 +114,31 @@ impl Revealed {
 // NPC.refresh describes which member of a recurring cast is currently
 // present. This follows campaign flags, independent of room coordinates.
 pub(crate) fn actor_present(id: &str, journey: &crate::play::Journey) -> Option<bool> {
-    let flags = &journey.campaign.triggers;
+    let flagged = |key: &str| journey.campaign.read().triggers.contains(key);
     let storm = || journey.trigger_value("storm");
     Some(match id {
         // NPC.init hides the first encounter after a visit to the base.
         // Until then, the entrance script controls when the actor appears.
-        "calam" if flags.contains("rbl_visited") => false,
-        "calam" if flags.contains("npc/calam") => true,
+        "calam" if flagged("rbl_visited") => false,
+        "calam" if flagged("npc/calam") => true,
         "calam2" => storm() == 0,
         "calam3" => storm() == 1,
         "calam4" => matches!(storm(), 2 | 3),
         "calam5" => storm() == 3,
-        "steel2" => !flags.contains("mbase_visited"),
+        "steel2" => !flagged("mbase_visited"),
         "steel" => storm() != 5,
-        "askari" => !flags.contains("story_ranger"),
-        "askari2" => flags.contains("story_ranger") && storm() == 0,
+        "askari" => !flagged("story_ranger"),
+        "askari2" => flagged("story_ranger") && storm() == 0,
         "askari3" => storm() >= 2,
-        "observer" => flags.contains("observer"),
+        "observer" => flagged("observer"),
         "observer2" => storm() == 2,
-        "mentor" => !flags.contains("theend"),
+        "mentor" => !flagged("theend"),
         _ => return None,
     })
 }
 
-#[derive(Component, Default)]
-struct Ally {
+#[derive(Component, Default, Clone)]
+pub(crate) struct Ally {
     target: Option<Entity>,
     weapons: [AlliedCycle; 2],
     aim: ControlHistory<f32>,
@@ -242,7 +243,7 @@ fn restore(
             && obj.actor.as_ref().is_some_and(|spec| {
                 spec.ai == "agro"
                     || (spec.flying && !obj.interactive)
-                    || journey.campaign.triggers.contains(&format!("agro/{}", obj.code))
+                    || journey.campaign.read().triggers.contains(&format!("agro/{}", obj.code))
             })
         {
             commands.entity(entity).insert(Ally::new(obj));
@@ -318,6 +319,7 @@ fn direct(
                 if obj.actor.as_ref().is_some_and(|spec| !spec.flying) {
                     journey
                         .campaign
+                        .write()
                         .triggers
                         .insert(format!("agro/{}", obj.code));
                 }
@@ -449,7 +451,7 @@ fn surface_actor_progress_restores_support_until_the_camp_visit() {
     world.run_system_once(restore).unwrap();
     assert!(world.get::<Ally>(actor).is_some());
     let mut journey = world.resource_mut::<Journey>();
-    journey.campaign.triggers.insert("rbl_visited".into());
+    journey.set_trigger("rbl_visited", "1");
     assert_eq!(actor_present("calam", &journey), Some(false));
 }
 
@@ -462,7 +464,7 @@ fn storm_show_reveals_the_hidden_observer_without_restoring_interaction() {
     let mut region = crate::content::test_land("src");
     let mut room = region.rooms.remove(&[0, 0, 0]).unwrap();
     let mut journey = Journey::default();
-    journey.campaign.triggers.insert("storm=3".into());
+    journey.set_trigger("storm", "3");
     let content = Content {
         programs: game.decode("story").unwrap(),
         texts: default(),
@@ -711,6 +713,57 @@ mod view {
     #[derive(Component)]
     pub(super) struct Patient(f32);
 
+    #[test]
+    #[ignore = "requires camp and vector assets"]
+    fn a_guest_can_see_the_doctor_in_a_room_without_the_host() {
+        use crate::content::{Pack, TEST_ROOT, test_game, test_land};
+        use bevy::render::RenderApp;
+
+        // A detached room installs its systems before the window lends it artwork.
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            crate::story::StoryPlugin,
+            crate::story::StoryView,
+        ))
+        .add_plugins(AssetPlugin::default())
+        .init_asset::<Image>()
+        .init_asset::<crate::client::FlashFill>()
+        .init_resource::<crate::room::Language>()
+        .init_resource::<crate::input::UiCapture>()
+        .init_resource::<crate::pip::Menu>()
+        .add_message::<bevy::window::WindowEvent>()
+        .add_message::<crate::play::save::Loaded>()
+        .insert_resource(Content::test_programs())
+        .insert_resource(test_game().test_inventory().0);
+        app.insert_sub_app(RenderApp, bevy::app::SubApp::new());
+        crate::vector::install(&mut app, &Pack::graphics(TEST_ROOT).unwrap()).unwrap();
+        let (journey, room) = Journey::enter(test_land(Journey::HOME), None).unwrap();
+        let i = room
+            .objects
+            .iter()
+            .position(|o| o.id == "vendor_medic")
+            .unwrap();
+        assert!(room.objects[i].enabled);
+        app.insert_resource(journey)
+            .insert_resource(room)
+            .init_resource::<StoryState>();
+        let world = app.world_mut();
+        let doctor = world.spawn((Prop(i), Position::default())).id();
+        world.run_schedule(Update);
+        assert!(
+            world
+                .query::<(&Picture, &Sprite, &Visibility)>()
+                .iter(world)
+                .any(|(p, sprite, v)| {
+                    p.source == doctor
+                        && matches!(p.layer, Layer::Body { .. })
+                        && *v == Visibility::Inherited
+                        && sprite.custom_size.is_some()
+                })
+        );
+    }
+
     // NPC.refresh keeps zzzGen set after treatment. The next sleep cue closes
     // the eyes again even if UnitNPC.openEyes was called during a conversation.
     pub(super) fn sleep(
@@ -752,12 +805,13 @@ mod view {
             entry
         } else {
             let at = journey
+                .land
                 .region
                 .rooms
                 .iter()
                 .find_map(|(&at, room)| (room.name == "covert/room_0_0").then_some(at))
                 .unwrap();
-            journey.region.rooms.remove(&at).unwrap()
+            journey.land.region.rooms.remove(&at).unwrap()
         };
         let index = room
             .objects
@@ -783,9 +837,7 @@ mod view {
         assert_eq!(world.get::<Patient>(patient).unwrap().0, 1.5);
         world
             .resource_mut::<Journey>()
-            .campaign
-            .triggers
-            .insert("patient_tr2=wait".into());
+            .set_trigger("patient_tr2", "wait");
         schedule.run(&mut world);
         assert!(world.resource::<Room>().objects[index].opened);
         schedule.run(&mut world);
@@ -910,7 +962,7 @@ mod view {
         title: Option<Res<crate::client::title::Title>>,
         (room, journey, fixed): (Res<Room>, Res<Journey>, Res<Time<Fixed>>),
         screen: Screen,
-        player: crate::LocalActor<(&Vitals, &Inventory)>,
+        host: Option<crate::LocalActor<(&Vitals, &Inventory)>>,
         actors: Query<(
             &Prop,
             &Position,
@@ -1008,13 +1060,16 @@ mod view {
                     important,
                     quiet,
                 } => {
-                    let topic = screen.story.topic(
-                        &obj.id,
-                        &journey,
-                        &player.0.progress,
-                        player.1,
-                        &screen.catalog,
-                    );
+                    // A guest can see and trade with residents without the story owner here.
+                    let topic = host.as_ref().and_then(|host| {
+                        screen.story.topic(
+                            &obj.id,
+                            &journey,
+                            &host.0.progress,
+                            host.1,
+                            &screen.catalog,
+                        )
+                    });
                     let node = match topic {
                         _ if !obj.interactive => None,
                         Some(c) if !c.important => Some(*dialogue),

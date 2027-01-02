@@ -1,8 +1,8 @@
 //! GUI.textWeapon is a row of three live text fields. The progress clip is
-//! positioned over the observed player in each camera's private layer.
+//! positioned over the observed player in the active view.
 use crate::{
     catalog::{Catalog, Id, Kind},
-    client::{GuestView, LocalMotion, PlayerView, UiFont, ViewOf, view_layer},
+    client::{GuestView, LocalMotion, PlayerView, UiFont, ViewOf},
     inventory::Inventory,
     motor::Player,
     pip::Menu,
@@ -57,7 +57,6 @@ fn setup(
         commands.spawn((
             Progress,
             ViewOf(camera),
-            view_layer(guest.is_some()),
             Sprite {
                 custom_size: Some(vec2(width, height) / TILE),
                 ..Sprite::from_image(server.load("hud/reload"))

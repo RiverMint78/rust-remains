@@ -133,7 +133,7 @@ impl Preload<'_> {
 }
 
 pub(super) fn prepare_land(room: Res<Room>, journey: Res<Journey>, mut preload: Preload) {
-    preload.room(&room, journey.region.skies.get(&journey.scene.at));
+    preload.room(&room, journey.land.region.skies.get(&journey.scene.at));
 }
 
 // Room entities, including carried weapons, can disappear in FixedUpdate,
@@ -167,7 +167,6 @@ type RoomSprite = Or<(With<View>, With<Picture>)>;
 #[derive(SystemParam)]
 pub(super) struct Visit<'w, 's> {
     journey: Res<'w, Journey>,
-    new_player: Query<'w, 's, (), Added<Player>>,
     sky: Query<'w, 's, (&'static camera::Sky, &'static Sprite)>,
     sprites: Query<'w, 's, (&'static Sprite, Option<&'static PropImages>), RoomSprite>,
     images: Res<'w, Assets<Image>>,
@@ -179,12 +178,11 @@ impl Visit<'_, '_> {
         art: &mut RoomArt,
         room: &Room,
         server: &AssetServer,
-        replaced: bool,
+        loaded: Option<crate::play::save::Loaded>,
     ) {
         let key = ArtKey::new(room);
-        // Only starting or loading a game replaces the player. Travel also
-        // emits Loaded, but keeps the same mural throughout the session.
-        let new_session = !self.new_player.is_empty();
+        let new_session =
+            art.artwork.template.is_empty() || loaded == Some(crate::play::save::Loaded::Campaign);
         if new_session {
             art.alternate_mural = fastrand::bool();
         }
@@ -197,7 +195,7 @@ impl Visit<'_, '_> {
             .unwrap_or_else(|| key.load(server, art.alternate_mural));
         let recent = &mut art.recent;
         let ahead = recent.ahead.take();
-        if replaced {
+        if loaded.is_some() {
             *recent = Recent::default();
         } else if !art.artwork.template.is_empty() {
             if active != art.active {
@@ -240,7 +238,7 @@ impl Visit<'_, '_> {
         };
         // The camera keeps a shared sky alive even when its tint changes.
         // Only charge the previous room for a sky the camera will release.
-        let next_sky = self.journey.region.skies.get(&self.journey.scene.at);
+        let next_sky = self.journey.land.region.skies.get(&self.journey.scene.at);
         if let Some((sky, sprite)) = self.sky.iter().next()
             && next_sky.is_none_or(|next| next.image != sky.0)
         {
@@ -277,7 +275,7 @@ pub(super) fn predict(
 ) {
     if room.open_sky
         || room.trial.is_some()
-        || journey.travel.is_some()
+        || journey.land.travel.is_some()
         || journey.room_locked()
         || clock.is_paused()
     {
@@ -296,7 +294,11 @@ pub(super) fn predict(
             .and_then(|work| entering.get(work.entity).ok())
             .is_some_and(|p| room.objects[p.0].kind == Kind::Passage)
     }) {
-        journey.region.rooms.get_key_value(&journey.other_floor())
+        journey
+            .land
+            .region
+            .rooms
+            .get_key_value(&journey.other_floor())
     } else {
         // Explicit doors and committed destinations can replace a running prediction.
         if preload.art.pending
@@ -312,7 +314,7 @@ pub(super) fn predict(
         viewers().find_map(|(actor, _)| approaching_edge(&room, &journey, actor))
     };
     if let Some((at, room)) = next {
-        preload.room(room, journey.region.skies.get(at));
+        preload.room(room, journey.land.region.skies.get(at));
     } else if preload.art.recent.ahead.is_some() {
         preload.art.recent.ahead = None;
     }
@@ -350,7 +352,7 @@ fn approaching_edge<'a>(
             && let Some(crate::play::Boundary::Passage(target, _)) =
                 journey.boundary(room, from, size, outward)
         {
-            return journey.region.rooms.get_key_value(&target);
+            return journey.land.region.rooms.get_key_value(&target);
         }
     }
     None
@@ -434,8 +436,7 @@ fn committed_land_keeps_the_inflight_root_until_its_layers_arrive() {
     });
     world.insert_resource(art);
     world.insert_resource(room);
-    world.spawn(Player::new(vec2(4., 1.)));
-    world.write_message(Loaded);
+    world.write_message(Loaded::Campaign);
     world.run_schedule(Update);
     world.run_schedule(Last);
     let art = world.resource::<RoomArt>();
@@ -463,7 +464,7 @@ fn edge_warmup_requires_outward_motion_and_an_open_path_at_arrival() {
     let mut room = crate::creature::tests::arena();
     let mut journey = Journey::default();
     let next = [1, 0, 0];
-    journey.region.rooms.insert(next, room.clone());
+    journey.land.region.rooms.insert(next, room.clone());
     let mut actor = Player::new(vec2(7., 1.));
     assert!(approaching_edge(&room, &journey, &actor).is_none());
     actor.velocity.x = -6.;
@@ -479,10 +480,10 @@ fn edge_warmup_requires_outward_motion_and_an_open_path_at_arrival() {
     room.tiles[15].solid = false;
 
     let wall = room.columns as usize;
-    journey.region.rooms.get_mut(&next).unwrap().tiles[wall].solid = true;
+    journey.land.region.rooms.get_mut(&next).unwrap().tiles[wall].solid = true;
     assert!(approaching_edge(&room, &journey, &actor).is_none());
     room.tiles.fill(default());
-    journey.region.rooms.insert([0, 1, 0], room.clone());
+    journey.land.region.rooms.insert([0, 1, 0], room.clone());
     actor.feet = vec2(4., 0.5);
     actor.velocity = vec2(0., -8.);
     assert!(approaching_edge(&room, &journey, &actor).is_some());

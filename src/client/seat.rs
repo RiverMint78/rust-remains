@@ -1,21 +1,18 @@
 //! Local factory input. A window owns one seat even if its camera follows another.
 use super::{
-    GuestView, LocalMotion, ViewParts,
+    LocalMotion, ViewParts,
     scene::{Campaign, Seat},
 };
 use crate::{
-    input::{Action, InputButton, ViewButtons, cursor_event, event_window, lost_focus},
+    input::{Action, InputButton, InputCamera, ViewButtons, cursor_event, lost_focus, world_point},
     motor::Player,
     play::{
         Loadout, PlayerId,
-        coop::{self, Client, GUEST},
+        coop::{self, Client},
         save::Atlas,
     },
 };
-use bevy::{
-    prelude::*,
-    window::{Monitor, PrimaryMonitor, PrimaryWindow, WindowEvent},
-};
+use bevy::{prelude::*, window::WindowEvent};
 
 pub fn enter_factory(app: &mut App) -> Result<(), String> {
     let library = app
@@ -30,61 +27,11 @@ pub fn enter_factory(app: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-/// Desktop test harness only. Each real client needs just its primary view.
-pub fn guest_window(
-    mut commands: Commands,
-    mut primary: Single<&mut Window, With<PrimaryWindow>>,
-    monitor: Option<Single<&Monitor, With<PrimaryMonitor>>>,
-) {
-    // WindowPosition and WindowResolution both use physical pixels.
-    let screen = monitor.map_or(ivec2(1664, 900), |m| {
-        ivec2(m.physical_width as i32, m.physical_height as i32)
-    });
-    let unit = ((screen.x - 64) / 32)
-        .min((screen.y - 144) / 9)
-        .clamp(1, 80);
-    let size = ivec2(16, 9) * unit;
-    let start = (screen - size * ivec2(2, 1)) / 2 - ivec2(16, 0);
-    primary
-        .resolution
-        .set_physical_resolution(size.x as u32, size.y as u32);
-    primary.position.set(start);
-    commands.spawn((
-        GuestView(GUEST),
-        Window {
-            resolution: primary.resolution.clone(),
-            position: WindowPosition::At(start + ivec2(size.x + 32, 0)),
-            visible: primary.visible,
-            ..default()
-        },
-    ));
-}
-
-// The focused window accepts normal controls. Extra keys operate the other
-// seat so both characters can move and fire on a single keyboard.
-fn other_key(key: KeyCode) -> Option<InputButton> {
-    use KeyCode::*;
-    Some(InputButton::Key(match key {
-        ArrowLeft => KeyA,
-        ArrowRight => KeyD,
-        ArrowUp => KeyW,
-        ArrowDown => KeyS,
-        Numpad0 => Space,
-        Numpad1 => KeyF,
-        Numpad2 => KeyE,
-        Numpad3 => return Some(InputButton::Mouse(MouseButton::Left)),
-        Numpad4 => KeyR,
-        Numpad5 => Digit3,
-        _ => return None,
-    }))
-}
-
 #[derive(Component, Default)]
 pub(super) struct Controls {
     pub(super) console: super::console::Console,
     pub(super) events: Vec<WindowEvent>,
     pub(super) zoom: Option<crate::options::Zoom>,
-    pub(super) displayed: Option<(PlayerId, crate::play::RoomVisit)>,
 }
 
 fn with_client<T>(
@@ -92,77 +39,35 @@ fn with_client<T>(
     seat: PlayerId,
     run: impl FnOnce(&mut Client) -> T,
 ) -> Option<T> {
-    coop::with_player(world, seat, |room, actor| {
-        run(&mut room.get_mut::<Client>(actor).unwrap())
-    })
+    coop::player_component::<Client>(world, seat).map(|mut client| run(&mut client))
 }
 
 pub(super) fn capture(
     mut events: MessageReader<WindowEvent>,
     mut campaign: NonSendMut<Campaign>,
-    mut windows: Query<(
-        Entity,
-        &Seat,
-        &mut Window,
-        &ViewParts,
-        &mut ViewButtons,
-        &mut Controls,
-    )>,
-    keys: Res<ButtonInput<KeyCode>>,
+    source: Single<(&Seat, &mut Window, &mut ViewButtons, &mut Controls)>,
     bindings: Res<crate::input::Bindings>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
+    camera: InputCamera,
     mut exit: MessageWriter<AppExit>,
 ) {
     let world = campaign.sim.world_mut();
-    let mut seats = smallvec::SmallVec::<[(PlayerId, bool); 2]>::new();
-    for (_, seat, _, _, mut view, mut controls) in &mut windows {
-        seats.push((seat.0, controls.console.open));
-        controls.events.clear();
-        view.zooms = 0;
-    }
-    // Only the two-window harness routes extra keys to a different operator.
-    // A spectator must not drive the player they are watching.
-    let other = |world: &World, seat: PlayerId, seats: &[(PlayerId, bool)]| {
-        if seats.len() != 2 || world.resource::<coop::Session>().observing(seat) != seat {
-            return None;
-        }
-        seats
-            .iter()
-            .find_map(|&(id, busy)| (id != seat && !busy).then_some(id))
-    };
-    let project = |parts: &ViewParts, point: Option<Vec2>| {
-        let point = point?;
-        let (view, transform) = parts.iter().find_map(|part| cameras.get(part).ok())?;
-        view.viewport_to_world_2d(transform, point).ok()
-    };
+    let (&Seat(seat), mut source, mut view, mut controls) = source.into_inner();
+    controls.events.clear();
+    view.zooms = 0;
     for event in events.read() {
         if matches!(event, WindowEvent::WindowCloseRequested(_)) {
             exit.write(AppExit::Success);
             continue;
         }
-        // Either window can drive both seats. Switching between them does
-        // not necessarily emit a whole-application KeyboardFocusLost event.
+        controls.events.push(event.clone());
         if lost_focus(event) {
-            for (id, seat, window, _, mut view, mut controls) in &mut windows {
-                if event_window(event).is_none_or(|source| source == id) {
-                    controls.events.push(event.clone());
-                }
-                with_client(world, seat.0, Client::release_buttons);
-                view.release();
-                if !window.focused {
-                    view.cursor = None;
-                }
+            with_client(world, seat, Client::release_buttons);
+            view.release();
+            if !source.focused {
+                view.cursor = None;
             }
             continue;
         }
-        let Some(window) = event_window(event) else {
-            continue;
-        };
-        let Ok((_, seat, mut source, parts, mut view, mut controls)) = windows.get_mut(window)
-        else {
-            continue;
-        };
-        controls.events.push(event.clone());
         if let Some((_, point)) = cursor_event(event) {
             view.cursor = point;
             continue;
@@ -172,12 +77,9 @@ pub(super) fn capture(
             view.cursor = source.cursor_position();
             continue;
         }
-        if controls.console.capture(seat.0, event) {
+        if controls.console.capture(seat, event) {
             controls.events.pop();
-            if let Some((_, busy)) = seats.iter_mut().find(|(id, _)| *id == seat.0) {
-                *busy = controls.console.open;
-            }
-            with_client(world, seat.0, Client::release_buttons);
+            with_client(world, seat, Client::release_buttons);
             view.release();
             continue;
         }
@@ -186,7 +88,7 @@ pub(super) fn capture(
             && key.state.is_pressed()
             && !key.repeat
             && matches!(key.key_code, KeyCode::ArrowLeft | KeyCode::ArrowRight)
-            && coop::cycle_observer(world, seat.0, key.key_code == KeyCode::ArrowRight)
+            && coop::cycle_observer(world, seat, key.key_code == KeyCode::ArrowRight)
         {
             controls.events.pop();
             continue;
@@ -197,28 +99,27 @@ pub(super) fn capture(
         if !source.focused {
             continue;
         }
-        // Resolve each edge against the sending window's cursor at that instant.
-        let point = project(parts, view.cursor);
-        if let InputButton::Key(key) = button
-            && !bindings.0.contains_key(&button)
-            && let Some(mapped) = other_key(key)
-            && let Some(target) = other(world, seat.0, &seats)
-        {
-            with_client(world, target, |client| client.button(mapped, state, point));
+        // Spectators have no actor or menu. While playing, PipBuck owns
+        // display shortcuts so rebinding and text input take precedence.
+        if coop::observing(world, seat) != seat {
+            if super::display_shortcut(
+                event,
+                matches!(source.mode, bevy::window::WindowMode::Windowed),
+                &bindings,
+            ) {
+                super::toggle_window(&mut source);
+            }
             continue;
         }
-        with_client(world, seat.0, |client| {
-            if super::display_shortcut(event, &source, &bindings) {
-                super::toggle_window(&mut source);
-                controls.events.pop();
-                return;
-            }
+        let point = world_point(&camera, view.cursor);
+        with_client(world, seat, |client| {
             if client.inspecting()
                 || button == InputButton::Key(KeyCode::Escape)
                 || matches!(
                     bindings.0.get(&button),
                     Some(
-                        Action::Pip
+                        Action::Fullscreen
+                            | Action::Pip
                             | Action::Inventory
                             | Action::Status
                             | Action::Skills
@@ -234,47 +135,13 @@ pub(super) fn capture(
             client.bound_button(button, state, point, &bindings);
         });
     }
-    // A held keypad attack borrows the sending camera's world point only.
-    // Never give the other window its pixel coordinates or its UI events.
-    let shared = if [KeyCode::Numpad2, KeyCode::Numpad3]
-        .into_iter()
-        .any(|key| keys.pressed(key) && !bindings.0.contains_key(&InputButton::Key(key)))
-    {
-        windows
-            .iter()
-            .find(|(_, _, window, _, _, c)| window.focused && !c.console.open)
-            .and_then(|(_, seat, _, parts, view, _)| {
-                Some((other(world, seat.0, &seats)?, project(parts, view.cursor)))
-            })
-    } else {
-        None
-    };
-    let separate_hover = bindings.separate_hover();
-    for (_, seat, _, parts, mut view, _) in &mut windows {
-        let point = match shared {
-            Some((id, point)) if id == seat.0 => point,
-            _ => project(parts, view.cursor),
-        };
-        let inspecting = with_client(world, seat.0, |client| {
-            client.separate_hover = separate_hover;
-            client.cursor = point;
-            client.inspecting()
-        });
-        if inspecting.unwrap_or(true) {
-            view.release();
-        }
-    }
-}
-
-// Both clients are on this machine, so both locally predicted poses can
-// share the world layer. Never write a predicted pose into the simulation.
-pub(super) fn predict_view(mut actors: Query<(&Client, &mut LocalMotion)>) {
-    for (client, mut motion) in &mut actors {
-        let player = client.player();
-        *motion = LocalMotion {
-            previous: player.previous,
-            feet: player.feet,
-        };
+    let inspecting = with_client(world, seat, |client| {
+        client.separate_hover = bindings.separate_hover();
+        client.cursor = world_point(&camera, view.cursor);
+        client.inspecting()
+    });
+    if inspecting.unwrap_or(true) {
+        view.release();
     }
 }
 
@@ -317,9 +184,9 @@ mod tests {
         window::WindowFocused,
     };
 
-    const HOST: PlayerId = PlayerId::HOST;
+    use crate::play::coop::GUEST;
 
-    fn pair() -> (App, [Entity; 2]) {
+    fn preview() -> (App, Entity) {
         // Use the actual local command stream, without a level or a GPU.
         let mut sim = App::new();
         let mut data = crate::pip_data::PipData::default();
@@ -349,27 +216,22 @@ mod tests {
         let mut shell = App::new();
         shell
             .add_message::<WindowEvent>()
-            .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<crate::input::Bindings>()
             .add_systems(PreUpdate, capture);
         let world = shell.world_mut();
         world.insert_non_send(Campaign::new(sim));
-        let windows = [GUEST, HOST].map(|seat| {
-            let id = world
-                .spawn((
-                    Window {
-                        focused: seat == GUEST,
-                        ..default()
-                    },
-                    Seat(seat),
-                    ViewButtons::default(),
-                    Controls::default(),
-                ))
-                .id();
-            world.spawn(crate::client::ViewOf(id));
-            id
-        });
-        (shell, windows)
+        let id = world
+            .spawn((
+                Window {
+                    focused: true,
+                    ..default()
+                },
+                Seat(GUEST),
+                ViewButtons::default(),
+                Controls::default(),
+            ))
+            .id();
+        (shell, id)
     }
 
     fn key(window: Entity, key_code: KeyCode, state: ButtonState) -> WindowEvent {
@@ -400,7 +262,7 @@ mod tests {
 
     #[test]
     fn a_tap_between_steps_reaches_only_the_sending_seat_once() {
-        let (mut app, [guest, host]) = pair();
+        let (mut app, guest) = preview();
         let shell = app.world_mut();
         shell
             .resource_mut::<crate::input::Bindings>()
@@ -409,7 +271,6 @@ mod tests {
         shell.write_message(key(guest, KeyCode::ArrowRight, Pressed));
         assert!(frame(shell, 0).is_empty());
         assert_eq!(shell.get::<Controls>(guest).unwrap().events.len(), 1);
-        assert!(shell.get::<Controls>(host).unwrap().events.is_empty());
         shell.write_message(key(guest, KeyCode::ArrowRight, Released));
         let edges: Vec<_> = [1, 4, 8, 0]
             .into_iter()
@@ -426,16 +287,15 @@ mod tests {
     }
 
     #[test]
-    fn changing_focus_releases_both_seats_and_a_spectator_cannot_drive_either() {
-        let (mut app, [guest, host]) = pair();
+    fn focus_loss_releases_the_local_seat_and_a_spectator_cannot_drive() {
+        let (mut app, guest) = preview();
         let shell = app.world_mut();
         shell.write_message(key(guest, KeyCode::KeyA, Pressed));
         shell.write_message(key(guest, KeyCode::ArrowRight, Pressed));
         let edges = frame(shell, 4);
         assert!(edges.contains(&(GUEST, Action::Left, Pressed)));
-        assert!(edges.contains(&(HOST, Action::Right, Pressed)));
+        assert!(edges.iter().all(|(id, _, _)| *id == GUEST));
         shell.get_mut::<Window>(guest).unwrap().focused = false;
-        shell.get_mut::<Window>(host).unwrap().focused = true;
         shell.write_message(WindowEvent::WindowFocused(WindowFocused {
             window: guest,
             focused: false,
@@ -450,9 +310,12 @@ mod tests {
             coop::watch_finale(sim, GUEST);
         }
         shell.get_mut::<Window>(guest).unwrap().focused = true;
-        shell.get_mut::<Window>(host).unwrap().focused = false;
         shell.write_message(key(guest, KeyCode::KeyF, Pressed));
-        shell.write_message(key(guest, KeyCode::Numpad1, Pressed));
+        shell.write_message(key(guest, KeyCode::F11, Pressed));
         assert!(frame(shell, 4).is_empty());
+        assert!(!matches!(
+            shell.get::<Window>(guest).unwrap().mode,
+            bevy::window::WindowMode::Windowed
+        ));
     }
 }

@@ -24,8 +24,7 @@ impl Plugin for TargetPlugin {
             PostUpdate,
             highlight
                 .in_set(crate::client::Projected)
-                .run_if(show_highlights)
-                .run_if(resource_exists::<UiScale>),
+                .run_if(show_highlights),
         );
     }
 }
@@ -82,7 +81,6 @@ type TargetSprite<'a> = (
 fn highlight(
     mut commands: Commands,
     players: Query<&Sats>,
-    ui: Res<UiScale>,
     cameras: Query<(Entity, &Camera, &GlobalTransform, &PlayerView)>,
     pictures: Query<TargetSprite<'static>, Or<(With<Picture>, With<View>, With<TargetPart>)>>,
     images: Res<Assets<Image>>,
@@ -94,6 +92,7 @@ fn highlight(
     mut materials: ResMut<Assets<Target>>,
 ) {
     for (id, camera, view, actors) in &cameras {
+        let scale = crate::hud::camera_scale(camera);
         let sats = players.get(actors.operator).ok().filter(|s| s.planning());
         let viewport = camera
             .physical_target_size()
@@ -138,7 +137,7 @@ fn highlight(
             let (Ok(a), Ok(b)) = (project(bounds.min), project(bounds.max)) else {
                 continue;
             };
-            let screen = Rect::from_corners(a / ui.0, b / ui.0);
+            let screen = Rect::from_corners(a / scale, b / scale);
             let logical = bounds.size() * TILE;
             let span = screen.size() * (Vec2::ONE + Vec2::splat(4.) / logical);
             let origin = screen.center() - span * 0.5;

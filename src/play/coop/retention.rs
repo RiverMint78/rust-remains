@@ -11,11 +11,27 @@ pub(super) struct Away {
     fallen: bool,
 }
 
-impl Session {
-    pub(crate) fn observing(&self, id: PlayerId) -> PlayerId {
-        self.away.get(&id).and_then(|a| a.watching).unwrap_or(id)
-    }
+fn campaign_mut(world: &mut World) -> std::sync::RwLockWriteGuard<'_, journey::CampaignState> {
+    world
+        .resource_mut::<Journey>()
+        .into_inner()
+        .campaign
+        .write()
+}
 
+pub(crate) fn observing(world: &World, id: PlayerId) -> PlayerId {
+    world
+        .resource::<Journey>()
+        .campaign
+        .read()
+        .party
+        .away
+        .get(&id)
+        .and_then(|a| a.watching)
+        .unwrap_or(id)
+}
+
+impl Party {
     pub(in crate::play) fn fallen_observers(&self) -> impl Iterator<Item = PlayerId> {
         self.away
             .iter()
@@ -30,30 +46,24 @@ impl Session {
         }
         self.away.insert(id, away);
     }
-
-    pub(in crate::play) fn collect_observers(&mut self, room: &mut Self) {
-        while let Some((id, away)) = room.away.pop_first() {
-            self.retain(id, away);
-        }
-    }
 }
 
 // Two maps can reuse the same room coordinates for different terrain.
-fn land(world: &World) -> (String, Option<(u64, u8)>) {
-    let id = &world.resource::<Room>().region;
-    let run = world.resource::<Journey>().campaign.runs.get(id);
-    (id.clone(), run.map(|r| (r.seed, r.stage)))
+fn floor(campaign: &journey::CampaignState, region: &str) -> Option<(u64, u8)> {
+    campaign.runs.get(region).map(|r| (r.seed, r.stage))
 }
 
 impl Away {
     fn take(room: &mut World, id: PlayerId, fallen: bool) -> Self {
-        let origin = (!fallen && !room.contains_resource::<active::Secondary>())
+        let origin = (!fallen && room.resource::<Session>().present(PlayerId::HOST))
             .then(|| RoomVisit(visit(room)));
         let mut body = PassengerBody::take(room, id);
         body.release_scene();
+        let region = room.resource::<Room>().region.clone();
+        let stage = floor(&room.resource::<Journey>().campaign.read(), &region);
         Self {
             origin,
-            land: land(room),
+            land: (region, stage),
             body,
             watching: fallen.then_some(PlayerId::HOST),
             fallen,
@@ -66,19 +76,19 @@ pub(in crate::play) fn disengage(
     mut journey: ResMut<Journey>,
     mut residents: journey::Residents,
 ) {
-    residents.forget_player(&mut journey, id);
+    residents.player_left(&mut journey, id, None);
 }
 
 pub fn leave(world: &mut World, id: PlayerId) -> bool {
     suspend(world, id);
-    world.resource_mut::<Session>().away.remove(&id).is_some()
+    campaign_mut(world).party.away.remove(&id).is_some()
 }
 
 pub fn suspend(world: &mut World, id: PlayerId) -> bool {
     if id == PlayerId::HOST {
         return false;
     }
-    if let Some(away) = world.resource_mut::<Session>().away.get_mut(&id) {
+    if let Some(away) = campaign_mut(world).party.away.get_mut(&id) {
         return away.watching.take().is_some();
     }
     let Some(away) = active::for_seat(world, id, |room| {
@@ -87,7 +97,7 @@ pub fn suspend(world: &mut World, id: PlayerId) -> bool {
     }) else {
         return false;
     };
-    world.resource_mut::<Session>().retain(id, away);
+    campaign_mut(world).party.retain(id, away);
     active::retire_empty(world);
     true
 }
@@ -96,7 +106,7 @@ pub fn suspend(world: &mut World, id: PlayerId) -> bool {
 /// after their occupants and pending rewards return to the campaign.
 pub(crate) fn watch_finale(world: &mut World, id: PlayerId) {
     let away = Away::take(world, id, true);
-    world.resource_mut::<Session>().retain(id, away);
+    campaign_mut(world).party.retain(id, away);
 }
 
 /// Watch an active player without borrowing their controls or progress.
@@ -108,19 +118,24 @@ pub fn watch(world: &mut World, id: PlayerId, target: PlayerId) -> bool {
     {
         return false;
     }
-    let game = world.resource::<Session>();
-    if game.ended || (game.observing(id) == id && !suspend(world, id)) {
+    if world.resource::<StoryState>().game_over()
+        || (observing(world, id) == id && !suspend(world, id))
+    {
         return false;
     }
-    let mut game = world.resource_mut::<Session>();
-    game.away.get_mut(&id).unwrap().watching = Some(target);
+    campaign_mut(world)
+        .party
+        .away
+        .get_mut(&id)
+        .unwrap()
+        .watching = Some(target);
     true
 }
 
 /// Return whether a spectator handled the key, even with only one target.
 pub fn cycle_observer(world: &mut World, id: PlayerId, forward: bool) -> bool {
     let session = world.resource::<Session>();
-    let mut target = session.observing(id);
+    let mut target = observing(world, id);
     if target == id {
         return false;
     }
@@ -142,7 +157,13 @@ pub(in crate::play) fn rejoin_observers(world: &mut World) {
     {
         return;
     }
-    let fallen: Vec<_> = game.fallen_observers().collect();
+    let fallen: Vec<_> = world
+        .resource::<Journey>()
+        .campaign
+        .read()
+        .party
+        .fallen_observers()
+        .collect();
     for id in fallen {
         resume(world, id);
     }
@@ -152,7 +173,13 @@ pub(in crate::play) fn rejoin_observers(world: &mut World) {
 pub fn resume(world: &mut World, id: PlayerId) -> bool {
     let mut players = world.query::<(&PlayerId, &Player, &Vitals)>();
     let game = world.resource::<Session>();
-    let Some(away) = game.away.get(&id).filter(|_| !game.ended) else {
+    let current = world.resource::<Journey>().campaign.read();
+    let Some(away) = current
+        .party
+        .away
+        .get(&id)
+        .filter(|_| !world.resource::<StoryState>().game_over())
+    else {
         return false;
     };
     let host = world.get::<Vitals>(game.seats[0].unwrap()).unwrap();
@@ -161,12 +188,17 @@ pub fn resume(world: &mut World, id: PlayerId) -> bool {
         if away.watching.is_some() {
             return false;
         }
-        let mut game = world.resource_mut::<Session>();
-        game.away.get_mut(&id).unwrap().watching = Some(PlayerId::HOST);
+        drop(current);
+        campaign_mut(world)
+            .party
+            .away
+            .get_mut(&id)
+            .unwrap()
+            .watching = Some(PlayerId::HOST);
         return true;
     }
     let room = world.resource::<Room>();
-    let changed_land = away.land != land(world);
+    let changed_land = away.land.0 != room.region || away.land.1 != floor(&current, &room.region);
     let crossed = changed_land || away.origin != Some(RoomVisit(visit(world)));
     let actor = &away.body.player.actor;
     let size = if crossed {
@@ -191,9 +223,10 @@ pub fn resume(world: &mut World, id: PlayerId) -> bool {
             .collect::<Vec<_>>();
         room.beside_entry(at, size, &occupied)
     };
+    drop(current);
     let Away {
         mut body, fallen, ..
-    } = world.resource_mut::<Session>().away.remove(&id).unwrap();
+    } = campaign_mut(world).party.away.remove(&id).unwrap();
     let player = &mut body.player;
     if player.stats.difficulty != difficulty {
         player.stats.difficulty = difficulty;

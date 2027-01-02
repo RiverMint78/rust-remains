@@ -14,7 +14,7 @@ mod view;
 #[cfg(feature = "client")]
 pub(super) use view::install;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Defense {
     pub shield: f32,
     pub crystal: f32,
@@ -283,7 +283,7 @@ fn cast(
     let remaining = stats.spells.remaining(id);
     let reason = if bag.hidden(id) {
         Some("info/disSpell")
-    } else if stats.health <= 0. || Cost::disabled(stats) || (spec.attack && !stats.can_attack()) {
+    } else if !stats.active() || Cost::disabled(stats) || (spec.attack && !stats.can_attack()) {
         Some("info/noSpells")
     } else if remaining > 0. {
         Some("info/spellCuld")
@@ -391,12 +391,11 @@ fn cast(
 }
 
 /// Pivot and cosine/sine components of the horn tip for each pose.
-#[derive(Resource, Default)]
-pub(crate) struct CastOrigins(pub(crate) BTreeMap<crate::room::Clip, Vec<[Vec2; 3]>>);
+pub(crate) type CastOrigins = crate::content::Table<BTreeMap<crate::room::Clip, Vec<[Vec2; 3]>>>;
 
 impl CastOrigins {
     pub(super) fn position(&self, actor: &Player, room: &Room) -> Vec2 {
-        let Some(track) = self.0.get(&actor.pose.clip) else {
+        let Some(track) = self.get(&actor.pose.clip) else {
             return actor.center(room);
         };
         let index = actor.pose.frame(actor.velocity, actor.facing, track.len());

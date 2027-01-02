@@ -15,7 +15,7 @@ pub(super) fn floor(
             || player.swimming
             || player.hovering().is_some()
             || player.support != Some(crate::terrain::Support::Ground)
-            || stats.health <= 0.
+            || !stats.active()
         {
             continue;
         }
@@ -160,7 +160,7 @@ pub(super) fn step(
             continue;
         }
         let down = actor.landing_speed.max(-actor.velocity.y);
-        if vitals.health <= 0.
+        if !vitals.active()
             || down <= 0.
             || actor.feet.y >= actor.previous.y
             || actor.swimming

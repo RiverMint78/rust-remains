@@ -80,16 +80,19 @@ impl Canvas<'_, '_, '_, '_> {
         let edge = self.value_edge(false);
         let job = &m.work.jobs[index];
         self.art("row", by);
-        let value = if let Task::Repair { repair: r, .. } = &job.task {
-            let relative = |points: f32| format!("{}%", (points / r.max * 1000.).round() / 10.);
-            self.label("type", by, &relative(r.points));
-            let hp = if matches!(c.entry(job.id).pet_info(), Some(Pet::Owl)) {
-                Some(stats.pet_stats(Pet::Owl).hp)
+        let value = if let Task::Repair { points, .. } = job.task {
+            let condition = if matches!(c.entry(job.id).pet_info(), Some(Pet::Owl)) {
+                let owl = stats.pet_stats(Pet::Owl);
+                Some((owl.hp, owl.max_hp))
             } else {
                 bag.repair_condition(&c.catalog, &c.data, job.id)
-                    .map(|(hp, _)| hp as f32)
+                    .map(|(hp, max)| (hp as f32, max as f32))
             };
-            hp.map(relative)
+            condition.map(|(hp, max)| {
+                let relative = |amount: f32| format!("{}%", (amount / max * 1000.).round() / 10.);
+                self.label("type", by, &relative(points));
+                relative(hp)
+            })
         } else {
             None
         };

@@ -4,9 +4,10 @@ use super::*;
 
 impl Menu {
     pub(in crate::pip) fn select_valuables(&mut self, c: &Content) {
-        for (&id, q) in &self.trade.quotes {
+        let trade = &mut self.trade.visit;
+        for (&id, q) in &trade.quotes {
             if c.entry(id).category == "valuables" {
-                self.trade.basket.insert(id, q.available);
+                trade.basket.insert(id, q.available);
             }
         }
         // Keep the quotes. The next click at the same position checks out the basket.
@@ -15,7 +16,7 @@ impl Menu {
     }
 }
 
-impl Trade {
+impl TradePage {
     pub(in crate::pip) fn confirmation(&self) -> Option<(Target, &'static str)> {
         match (self.tab, self.basket.is_empty()) {
             (Tab::Sell, true) if self.valuables => Some((Target::SelectValuables, "sellall")),
@@ -31,13 +32,13 @@ impl Trade {
             Clinic(Machine) => &[(Clinic(Machine), "med1")],
             Clinic(Charity) => &[(Clinic(Charity), "med1")],
             Clinic(Doctor) => &[(Clinic(Doctor), "med1"), (Buy, "med2")],
-            _ => self.retail,
+            _ => self.shop.tabs(),
         };
         // PipPageVend hides the third tab on plain shops. Quests stay in
         // the fourth slot, even if this named actor currently has none.
-        let tasks =
-            (!self.treating() && self.owner == PlayerId::HOST && !local_vendor(&self.vendor))
-                .then_some((Vec2::X * (3. * TAB_WIDTH), Tasks, "vend4"));
+        let tasks = self
+            .offers_tasks()
+            .then_some((Vec2::X * (3. * TAB_WIDTH), Tasks, "vend4"));
         tabs.iter()
             .enumerate()
             .map(|(i, &(tab, label))| (Vec2::X * (i as f32 * TAB_WIDTH), tab, label))
@@ -57,16 +58,15 @@ impl Interaction<'_, '_> {
     ) {
         if m.trade.tab == Tab::Repair {
             if button == MouseButton::Left {
-                let paid = m.trade.repair(c, bag, stats, id);
+                let paid = m.trade.pay_repair(c, bag, stats, id, &mut self.commands);
                 if paid == 0 {
                     return;
                 }
-                m.trade.collect(paid, &mut self.commands);
             }
         } else {
             let change = Selection::click(button, m.control(), m.shift());
             m.trade
-                .select(m.trade.tab, &c.catalog, id, change, c.count(bag, "money"));
+                .select(&c.catalog, id, change, c.count(bag, "money"));
         }
         self.cue(1);
         m.dirty = true;

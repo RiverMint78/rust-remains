@@ -370,11 +370,6 @@ impl Burst {
         (Some(effect), reach)
     }
 
-    /// Sound and camera shake reach the player. Particles and AI noise stay local.
-    pub(super) fn offscreen_feedback(self, room: &Room, sound: &mut impl FnMut(&str, f32)) -> f32 {
-        self.feedback(room, sound).0.map_or(0., |fx| fx.shake)
-    }
-
     fn wall_contacts(self, size: IVec2, mut contact: impl FnMut(IVec2, Vec2)) {
         let extent = Vec2::splat(self.radius);
         let origin = self.center.floor().as_ivec2();
@@ -468,7 +463,7 @@ pub(super) fn resolve(
             let exposure = wave.contact(*item, &room, middle, size, player.actor.support.is_some());
             // Feedback::hurt handles room immunity. Unit.udarBullet still applies
             // knockback when the player takes no damage in training.
-            if exposure.scale > 0. && player.stats.health > 0. {
+            if exposure.scale > 0. && player.stats.active() {
                 let self_damage = if id == item.effects.owner
                     && matches!(
                         (item.effects.periodic, item.effects.weapon),
@@ -709,7 +704,7 @@ fn offscreen_blast_breaks_the_same_cells_and_only_sounds_once() {
     };
     let mut cues = Vec::new();
     let mut sound = |key: &str, volume| cues.push((key.to_owned(), volume));
-    assert_eq!(blast.offscreen_feedback(&room, &mut sound), 4.);
+    assert_eq!(blast.feedback(&room, &mut sound).0.unwrap().shake, 4.);
     Wave::detonate(blast, &mut room, |room, hit| {
         crate::breakable::apply_hit(room, &hit)
     });
@@ -718,8 +713,8 @@ fn offscreen_blast_breaks_the_same_cells_and_only_sounds_once() {
     room.advance_water(1.);
     assert!(room.wet(blast.center));
     let echo = blast.tail(2).unwrap().burst;
-    assert_eq!(echo.offscreen_feedback(&room, &mut sound), 0.);
-    assert_eq!(blast.offscreen_feedback(&room, &mut sound), 4.);
+    assert!(echo.feedback(&room, &mut sound).0.is_none());
+    assert_eq!(blast.feedback(&room, &mut sound).0.unwrap().shake, 4.);
     assert_eq!(
         cues,
         [("expl_e".to_owned(), 1.), ("expl_uw".to_owned(), 1.)]

@@ -23,45 +23,32 @@ fn completed_contracts_restore_missing_flags_without_restarting_shipments() {
     let (mut world, _) = merchant_world();
     let data = world.remove_resource::<PipData>().unwrap();
     let mut journey = world.remove_resource::<Journey>().unwrap();
-    for id in ["collectPaintsA", "enclArmor", "testCryo"] {
-        journey.campaign.triggers.insert(format!("quest/{id}/done"));
+    {
+        let mut campaign = journey.campaign.write();
+        for id in ["collectPaintsA", "enclArmor", "testCryo"] {
+            campaign.triggers.insert(format!("quest/{id}/done"));
+        }
+        campaign.triggers.insert("test_cryo".into());
+        campaign.triggers.insert("quest/testCryo/4".into());
+        campaign.triggers.insert("quest/collectGems/1".into());
+        campaign.objectives.reputation = 6;
+        let counts = &mut campaign.objectives.counts;
+        counts.insert("quest/testCryo/4".into(), 5);
+        counts.insert("quest/collectGems/1".into(), 10);
+        counts.insert("quest/collectGems/2".into(), 3);
     }
-    journey.campaign.triggers.insert("test_cryo".into());
-    journey.campaign.triggers.insert("quest/testCryo/4".into());
-    journey
-        .campaign
-        .triggers
-        .insert("quest/collectGems/1".into());
-    journey.campaign.objectives.reputation = 6;
-    journey
-        .campaign
-        .objectives
-        .counts
-        .insert("quest/testCryo/4".into(), 5);
-    journey
-        .campaign
-        .objectives
-        .counts
-        .insert("quest/collectGems/1".into(), 10);
-    journey
-        .campaign
-        .objectives
-        .counts
-        .insert("quest/collectGems/2".into(), 3);
     journey.restore_quest_links(&data, &mut world.commands());
     journey.restore_quest_links(&data, &mut world.commands());
-    assert_eq!(journey.campaign.objectives.reputation, 6);
-    assert_eq!(journey.campaign.objectives.counts["quest/testCryo/4"], 5);
-    assert_eq!(
-        journey.campaign.objectives.counts["quest/collectGems/1"],
-        10
-    );
-    assert_eq!(journey.campaign.objectives.counts["quest/collectGems/2"], 3);
-    assert!(journey.campaign.triggers.contains("colors1"));
-    assert!(journey.campaign.triggers.contains("encl_armor=wait"));
-    assert!(journey.campaign.triggers.contains("test_cryo"));
-    assert!(!journey.campaign.triggers.contains("test_cryo=wait"));
-    assert!(!journey.campaign.triggers.contains("colors2"));
+    let campaign = journey.campaign.read();
+    assert_eq!(campaign.objectives.reputation, 6);
+    assert_eq!(campaign.objectives.counts["quest/testCryo/4"], 5);
+    assert_eq!(campaign.objectives.counts["quest/collectGems/1"], 10);
+    assert_eq!(campaign.objectives.counts["quest/collectGems/2"], 3);
+    assert!(campaign.triggers.contains("colors1"));
+    assert!(campaign.triggers.contains("encl_armor=wait"));
+    assert!(campaign.triggers.contains("test_cryo"));
+    assert!(!campaign.triggers.contains("test_cryo=wait"));
+    assert!(!campaign.triggers.contains("colors2"));
 }
 
 #[test]
@@ -73,6 +60,7 @@ fn cryo_commission_counts_outcomes_only_after_acceptance_and_keeps_spent_items()
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert("openland_random_stable".into());
     world
@@ -118,6 +106,7 @@ fn cryo_commission_counts_outcomes_only_after_acceptance_and_keeps_spent_items()
         !world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("quest/testCryo/done")
     );
@@ -126,8 +115,20 @@ fn cryo_commission_counts_outcomes_only_after_acceptance_and_keeps_spent_items()
     submit(&mut world, &mut schedule);
     submit(&mut world, &mut schedule);
     let journey = world.resource::<Journey>();
-    assert!(journey.campaign.triggers.contains("quest/testCryo/done"));
-    assert!(!journey.campaign.triggers.contains("quest/testCryo/1"));
+    assert!(
+        journey
+            .campaign
+            .read()
+            .triggers
+            .contains("quest/testCryo/done")
+    );
+    assert!(
+        !journey
+            .campaign
+            .read()
+            .triggers
+            .contains("quest/testCryo/1")
+    );
     assert_eq!(
         world.get::<Inventory>(player).unwrap().quantity(money),
         2000
@@ -143,13 +144,16 @@ fn vendor_reports_distinguish_proof_from_delivery_and_manual_acceptance() {
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert("openland_random_mane".into());
     world.write_message(AcceptAllQuests);
     menu.run(&mut world);
-    let accepted = &world.resource::<Journey>().campaign.triggers;
-    assert!(accepted.contains("retPistol") && accepted.contains("collectBlaster"));
-    assert!(!accepted.contains("hydroPon") && !accepted.contains("collectCanter"));
+    {
+        let accepted = &world.resource::<Journey>().campaign.read().triggers;
+        assert!(accepted.contains("retPistol") && accepted.contains("collectBlaster"));
+        assert!(!accepted.contains("hydroPon") && !accepted.contains("collectCanter"));
+    }
     let pistol = world.resource::<Catalog>().grant_id("psc^1").unwrap();
     // One job requires handing over the actual item. The other only checks
     // that the player owns it, and a second report cannot pay again.
@@ -175,6 +179,7 @@ fn vendor_reports_distinguish_proof_from_delivery_and_manual_acceptance() {
             world
                 .resource::<Journey>()
                 .campaign
+                .read()
                 .triggers
                 .contains(&format!("quest/{quest}/done"))
         );
@@ -186,6 +191,7 @@ fn vendor_reports_distinguish_proof_from_delivery_and_manual_acceptance() {
         !world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("hydroPon")
     );
@@ -215,6 +221,7 @@ fn paused_report_rechecks_proof_after_the_last_copy_leaves_the_bag() {
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert("openland_random_stable".into());
     let crystal = world.resource::<Catalog>().grant_id("fcrystal").unwrap();
@@ -228,6 +235,7 @@ fn paused_report_rechecks_proof_after_the_last_copy_leaves_the_bag() {
         world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("quest/collectFcrystal/1")
     );
@@ -238,10 +246,13 @@ fn paused_report_rechecks_proof_after_the_last_copy_leaves_the_bag() {
             .consume_one(crystal)
     );
     submit(&mut world, &mut menu);
-    let flags = &world.resource::<Journey>().campaign.triggers;
-    assert!(
-        !flags.contains("quest/collectFcrystal/1") && !flags.contains("quest/collectFcrystal/done")
-    );
+    {
+        let flags = &world.resource::<Journey>().campaign.read().triggers;
+        assert!(
+            !flags.contains("quest/collectFcrystal/1")
+                && !flags.contains("quest/collectFcrystal/done")
+        );
+    }
     world
         .get_mut::<Inventory>(player)
         .unwrap()
@@ -251,6 +262,7 @@ fn paused_report_rechecks_proof_after_the_last_copy_leaves_the_bag() {
         world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("quest/collectFcrystal/done")
     );
@@ -288,6 +300,7 @@ fn headquarters_needs_the_document_and_the_leader_before_reporting() {
     let can_report = |w: &World| {
         w.resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("quest/storyHelpCovert/7/visible")
     };
@@ -328,10 +341,10 @@ fn all_twelve_nio_magazines_remain_collectible_after_reload() {
         bag: world.get::<Inventory>(player).unwrap(),
         catalog,
     };
-    let mut rolls = LootRolls(fastrand::Rng::with_seed(12));
+    let mut rolls = LootRolls::with_seed(12);
     let mut issues = 0;
-    for (at, mut room) in std::mem::take(&mut nio.region.rooms) {
-        let scale = (nio.difficulty_at(&room, at, data), nio.loot_limit());
+    for (at, mut room) in std::mem::take(&mut nio.land.region.rooms) {
+        let scale = (nio.difficulty_at(&room, at, data), nio.land.loot_limit());
         for index in 0..room.objects.len() {
             let obj = &room.objects[index];
             if !obj.contents.iter().any(|s| s.id == "col2") {
@@ -348,7 +361,7 @@ fn all_twelve_nio_magazines_remain_collectible_after_reload() {
                 index,
                 center,
                 scale,
-                &mut nio.campaign.book_drops,
+                &mut nio.campaign.write().book_drops,
                 &mut rolls,
                 data,
                 opener,
@@ -402,10 +415,11 @@ fn vendor_quest_partial_payment_survives_a_save_and_never_pays_twice() {
     assert_eq!(world.get::<Inventory>(player).unwrap().quantity(book), 12);
     visit(&mut world, &mut menu, "vendor_mage", "collectBooks");
     assert_eq!(world.get::<Inventory>(player).unwrap().quantity(caps), 1800);
-    let bytes = postcard::to_allocvec(&world.resource::<Journey>().campaign.objectives).unwrap();
+    let bytes =
+        postcard::to_allocvec(&world.resource::<Journey>().campaign.read().objectives).unwrap();
     let saved: QuestProgress = postcard::from_bytes(&bytes).unwrap();
     saved.validate(world.resource::<PipData>()).unwrap();
-    world.resource_mut::<Journey>().campaign.objectives = saved;
+    world.resource_mut::<Journey>().campaign.write().objectives = saved;
     {
         let mut bag = world.get_mut::<Inventory>(player).unwrap();
         bag.add_stack(book, 40);
@@ -419,7 +433,7 @@ fn vendor_quest_partial_payment_survives_a_save_and_never_pays_twice() {
         .find(|q| q.id == "collectBooks")
         .unwrap();
     let stage = quest.stages[0].status(
-        world.resource::<Journey>(),
+        &world.resource::<Journey>().campaign.read(),
         world.resource::<Catalog>(),
         world.get::<Inventory>(player).unwrap(),
     );
@@ -433,7 +447,12 @@ fn vendor_quest_partial_payment_survives_a_save_and_never_pays_twice() {
     assert_eq!(bag.quantity(caps), 50 * 150 + 5 * 500);
     assert_eq!(bag.quantity(prize), 1);
     assert_eq!(
-        world.resource::<Journey>().campaign.objectives.reputation,
+        world
+            .resource::<Journey>()
+            .campaign
+            .read()
+            .objectives
+            .reputation,
         2
     );
     assert_eq!(world.resource::<Messages<StoryRequest>>().len(), 1);
@@ -562,6 +581,7 @@ fn vendor_data_discovery_precedes_acceptance_and_a_used_pass_stays_recorded() {
         !world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("prob_data")
     );
@@ -580,6 +600,7 @@ fn vendor_data_discovery_precedes_acceptance_and_a_used_pass_stays_recorded() {
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert("openland_random_stable".into());
     scripts.run(&mut world);
@@ -587,6 +608,7 @@ fn vendor_data_discovery_precedes_acceptance_and_a_used_pass_stays_recorded() {
         world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("quest/collectData/1")
     );
@@ -602,6 +624,7 @@ fn vendor_data_discovery_precedes_acceptance_and_a_used_pass_stays_recorded() {
         !world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("collectData")
     );
@@ -645,7 +668,7 @@ fn vendor_data_discovery_precedes_acceptance_and_a_used_pass_stays_recorded() {
     );
     assert_eq!(bag.quantity(caps), 2000);
     assert_eq!(bag.owned_variant(amulet), Some(amulet));
-    let triggers = &world.resource::<Journey>().campaign.triggers;
+    let triggers = &world.resource::<Journey>().campaign.read().triggers;
     assert!(triggers.contains("quest/collectData/done"));
     assert!(triggers.contains("quest/collectData/2"));
     assert!(!triggers.contains("quest/collectData/3"));
@@ -674,6 +697,7 @@ fn vendor_lucerne_death_grants_the_named_variant_once_on_report() {
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert("openland_raiders".into());
     visit(&mut world, &mut merchant, "vendor_weapon", "killLucerne");
@@ -691,6 +715,7 @@ fn vendor_lucerne_death_grants_the_named_variant_once_on_report() {
         world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("quest/killLucerne/1")
     );
@@ -703,7 +728,12 @@ fn vendor_lucerne_death_grants_the_named_variant_once_on_report() {
     assert_eq!(bag.quantity(caps), 2500);
     assert_eq!(bag.durability(prize), Some(1.));
     assert_eq!(
-        world.resource::<Journey>().campaign.objectives.reputation,
+        world
+            .resource::<Journey>()
+            .campaign
+            .read()
+            .objectives
+            .reputation,
         3
     );
     #[cfg(feature = "client")]
@@ -757,10 +787,11 @@ fn vendor_armor_release_waits_for_the_next_stock_cycle() {
     assert!(
         journey
             .campaign
+            .read()
             .triggers
             .contains("quest/findProArmor/done")
     );
-    assert!(!journey.campaign.triggers.contains(&key));
+    assert!(!journey.campaign.read().triggers.contains(&key));
     assert!(journey.restock(&room, [], &catalog, &data, &mut bag, &stats));
-    assert!(journey.campaign.triggers.contains(&key));
+    assert!(journey.campaign.read().triggers.contains(&key));
 }

@@ -8,7 +8,7 @@ const TAMED: &str = "pet_phoenix";
 const HALF: f32 = 19. / TILE;
 const PERCH_GAP: f32 = 1. / TILE;
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct Wild {
     pub(crate) feet: Vec2,
     pub(super) facing: i8,
@@ -23,10 +23,10 @@ impl Wild {
     }
 
     pub(in crate::play) fn observe(&self, commands: &mut Commands, journey: &mut Journey) {
-        if !journey.campaign.defeats.contains_key("phoenix") {
-            journey.campaign.defeats.insert("phoenix".into(), 0);
+        if !journey.campaign.read().defeats.contains_key("phoenix") {
+            journey.campaign.write().defeats.insert("phoenix".into(), 0);
         }
-        if !journey.campaign.triggers.contains(QUEST) {
+        if !journey.campaign.read().triggers.contains(QUEST) {
             commands.write_message(quests::Change::Start(QUEST.into()));
         }
     }
@@ -40,8 +40,8 @@ impl Wild {
         catalog: &Catalog,
         bag: &mut Inventory,
     ) {
-        if journey.campaign.triggers.contains(TAMED)
-            || journey.campaign.triggers.contains(&self.owner)
+        if journey.campaign.read().triggers.contains(TAMED)
+            || journey.campaign.read().triggers.contains(&self.owner)
         {
             return;
         }
@@ -50,7 +50,7 @@ impl Wild {
             .iter()
             .find(|q| q.id == QUEST)
             .and_then(|q| q.stages.first())
-            .and_then(|s| s.progress(journey, catalog, bag))
+            .and_then(|s| s.progress(&journey.campaign.read(), catalog, bag))
         else {
             return;
         };
@@ -60,7 +60,7 @@ impl Wild {
         if fed {
             commands.write_message(quests::Change::Count("tame_ph".into()));
             if count + 1 >= required {
-                journey.campaign.triggers.insert(TAMED.into());
+                journey.campaign.write().triggers.insert(TAMED.into());
                 commands.write_message(StoryRequest::Script {
                     id: QUEST.into(),
                     owner: self.owner.clone(),
@@ -69,7 +69,7 @@ impl Wild {
             }
             // Mark the perch, not the room or its underlying container.
             // Generated room names already include the expedition seed.
-            journey.campaign.triggers.insert(self.owner.clone());
+            journey.campaign.write().triggers.insert(self.owner.clone());
         }
         commands.write_message(StoryRequest::Message {
             id: if fed { "phoenixFeed2" } else { "phoenixFeed1" }.into(),
@@ -83,12 +83,12 @@ fn owner(room: &Room, index: usize) -> String {
 }
 
 pub(crate) fn present(room: &Room, journey: &Journey) -> bool {
-    !journey.campaign.triggers.contains(TAMED)
+    !journey.campaign.read().triggers.contains(TAMED)
         && room.objects.iter().enumerate().any(|(i, o)| {
             o.phoenix
                 && o.enabled
                 && !o.broken
-                && !journey.campaign.triggers.contains(&owner(room, i))
+                && !journey.campaign.read().triggers.contains(&owner(room, i))
         })
 }
 
@@ -107,7 +107,9 @@ pub(in crate::play) fn place(
     let owner = owner(room, index);
     // During a reload the old journey is still in the world until the
     // room's deferred commands finish. Consult the incoming journey here.
-    if journey.campaign.triggers.contains(TAMED) || journey.campaign.triggers.contains(&owner) {
+    if journey.campaign.read().triggers.contains(TAMED)
+        || journey.campaign.read().triggers.contains(&owner)
+    {
         return;
     }
     commands.spawn((
@@ -150,7 +152,7 @@ pub(super) fn update(
                 .map(|(_, b, _)| b.feet);
         }
     }
-    let feeding = journey.campaign.triggers.contains(TAMED);
+    let feeding = journey.campaign.read().triggers.contains(TAMED);
     for (entity, mut bird, health) in &mut birds {
         if feeding && tame.is_none() {
             // The last bird is the owner of the pending conversation.
@@ -186,20 +188,21 @@ pub(super) fn update(
             && !moving
             && health.alive()
             && bird.falling < 3.
-            && !journey.campaign.triggers.contains(&bird.owner)
+            && !journey.campaign.read().triggers.contains(&bird.owner)
         {
             continue;
         }
         for (.., mut focus) in &mut players {
             focus.forget(entity);
         }
-        if !feeding && !journey.campaign.triggers.contains(&bird.owner) {
+        if !feeding && !journey.campaign.read().triggers.contains(&bird.owner) {
             journey
                 .campaign
+                .write()
                 .defeats
                 .entry("phoenix".into())
                 .or_default();
-            journey.campaign.triggers.insert(bird.owner.clone());
+            journey.campaign.write().triggers.insert(bird.owner.clone());
         }
         #[cfg(feature = "client")]
         commands.write_message(crate::creature::view::SummonBurst::Phoenix(
@@ -266,7 +269,7 @@ fn five_feedings_open_one_conversation_and_award_the_quest_once() {
                         &mut bag,
                     );
                     assert_eq!(bag.quantity(cookie), 0);
-                    assert_eq!(journey.campaign.triggers.contains(TAMED), i == 5);
+                    assert_eq!(journey.campaign.read().triggers.contains(TAMED), i == 5);
                 },
             )
             .unwrap();

@@ -137,7 +137,7 @@ pub(crate) struct Particle {
     pub fade: bool,
     pub fade_in: bool,
     pub premultiplied_tint: Option<LinearRgba>,
-    pub defeat_frame: Option<u8>,
+    pub after_step: bool,
     pub animation: Animation,
     pub spin: f32,
     pub age: f32,
@@ -159,7 +159,7 @@ impl Particle {
             // Part.step applies gravity after moving. Sample that trajectory
             // at the actual age. Only the defeat sparks are born after the
             // location's particle update, so other particles move immediately.
-            let n = if self.defeat_frame.is_some() {
+            let n = if self.after_step {
                 self.age
             } else {
                 self.age + 1.
@@ -177,7 +177,6 @@ pub(crate) fn advance(
     time: Res<Time>,
     mut last_sample: Local<u64>,
     room: Res<Room>,
-    story: Res<StoryState>,
     mut particles: Query<(Entity, &mut Particle, &mut Sprite, &mut Transform)>,
 ) {
     let dt = time.delta_secs();
@@ -189,9 +188,6 @@ pub(crate) fn advance(
     for (entity, mut particle, mut sprite, mut transform) in &mut particles {
         let color_due = refresh_color || particle.is_added();
         let p = &mut *particle;
-        if let Some(born) = p.defeat_frame {
-            p.age = story.defeat - f32::from(born);
-        }
         if p.age < 0. || p.age >= p.lifetime {
             commands.entity(entity).despawn();
             continue;
@@ -253,9 +249,7 @@ pub(crate) fn advance(
             };
             sprite.map_unchanged(|s| &mut s.color).set_if_neq(color);
         }
-        if p.defeat_frame.is_none() {
-            p.age += dt * REFERENCE_HZ;
-        }
+        p.age += dt * REFERENCE_HZ;
     }
 }
 
@@ -263,7 +257,6 @@ pub(crate) fn advance(
 fn particles_move_between_color_samples_and_are_tinted_on_spawn() {
     let mut app = App::new();
     app.init_resource::<Time>()
-        .init_resource::<StoryState>()
         .init_resource::<crate::pulse::PulseData>()
         .insert_resource(Room::test_grid(2, 2))
         .add_systems(Update, advance);
@@ -283,7 +276,7 @@ fn particles_move_between_color_samples_and_are_tinted_on_spawn() {
                 fade: true,
                 fade_in: false,
                 premultiplied_tint: None,
-                defeat_frame: None,
+                after_step: false,
                 animation: Animation::Still,
                 spin: 1.,
                 age: 0.,

@@ -11,7 +11,7 @@ pub(super) fn install(app: &mut App) {
             .before(share_experience)
             .in_set(RoomTransition)
             .in_set(Authority::Campaign)
-            .run_if(|land: Res<Journey>| !land.campaign.guest_travel.is_empty()),
+            .run_if(|land: Res<Journey>| !land.campaign.read().party.guest_travel.is_empty()),
     );
 }
 
@@ -21,23 +21,51 @@ fn host_stats(world: &World) -> &Vitals {
         .unwrap()
 }
 
-/// The campaign is on loan from the expedition. Keep the camp's own
-/// exploration for its next visit, independent of each player's Vision.
+impl Rooms {
+    // A camp may have gained or lost limited drops since the host left.
+    // An empty list also supersedes that camp's previous visit.
+    pub(in crate::play) fn camp_limits(&self, destination: &str) -> BTreeMap<&str, Vec<&str>> {
+        fn limit(drop: &Drop) -> Option<&str> {
+            match &drop.origin {
+                crate::room::LootOrigin::Limited(group) => Some(group),
+                _ => None,
+            }
+        }
+        let mut live = BTreeMap::new();
+        for (name, camp) in &self.camps {
+            if name == destination {
+                continue;
+            }
+            let mut limits: Vec<_> = camp
+                .resource::<Journey>()
+                .land
+                .drops
+                .values()
+                .flatten()
+                .filter_map(limit)
+                .collect();
+            for room in std::iter::once(camp).chain(camp.resource::<Rooms>().live.values()) {
+                if let Some(mut drops) = room.try_query::<&Drop>() {
+                    limits.extend(drops.iter(room).filter_map(limit));
+                }
+            }
+            live.insert(name.as_str(), limits);
+        }
+        live
+    }
+}
+
+/// The camp retains its own exploration independently of player vision.
 #[derive(Resource)]
 pub(in crate::play) struct Camp {
     pub(in crate::play) vision: vision::Vision,
     entrance: (RoomKey, Vec2),
+    // Keep an unarchivable camp intact, without retrying at 128 Hz.
+    pub(super) archive_failed: bool,
 }
 
 fn open_camp(main: &mut World, id: &str) -> Result<World, String> {
-    let Landing {
-        journey,
-        room,
-        vision,
-        drops,
-        player,
-        ..
-    } = main.resource_scope(|main, mut journey: Mut<Journey>| {
+    let landing = main.resource_scope(|main, mut journey: Mut<Journey>| {
         main.resource::<Atlas>().prepare_camp(
             id,
             &mut journey.campaign,
@@ -46,53 +74,50 @@ fn open_camp(main: &mut World, id: &str) -> Result<World, String> {
             main.resource(),
         )
     })?;
-    let mut camp = simulate_room(main, journey.scene.at);
-    camp.init_resource::<Rooms>();
-    camp.insert_resource(Camp {
-        vision,
-        entrance: (journey.scene.at, player.feet),
-    });
-    camp.insert_resource(journey);
-    camp.insert_resource(room);
-    let tick = coop::tick(main) + 1;
-    in_room(main, &mut camp, |world| {
-        world.run_system_cached_with(start, tick).unwrap();
-        loot::restore_floor(&mut world.commands(), drops);
-        world.flush();
-    });
-    Ok(camp)
+    Ok(start_camp(main, landing))
 }
 
-fn park_camp(main: &mut World, id: &str, camp: &mut World) -> Result<(), String> {
-    let difficulty = host_stats(main).difficulty;
-    in_room(main, camp, |world| {
-        retire_empty(world);
-        world.run_system_cached_with(sleep, None).unwrap();
-        let room = world.remove_resource::<Room>().unwrap();
-        world.resource_scope(|world, mut journey: Mut<Journey>| {
-            let key = journey.scene.at;
-            journey.region.rooms.insert(key, room);
-            world.resource::<Atlas>().park_camp(
-                id,
-                &mut journey,
-                &world.resource::<Camp>().vision,
-                difficulty,
-            )
-        })
-    })
+fn start_camp(main: &World, landing: Landing) -> World {
+    let Landing {
+        journey,
+        room,
+        vision,
+        drops,
+        player,
+        ..
+    } = landing;
+    let entrance = (journey.scene.at, player.feet);
+    let mut camp = start_land(main, journey, room, drops);
+    camp.insert_resource(Camp {
+        vision,
+        entrance,
+        archive_failed: false,
+    });
+    camp
+}
+
+fn start_land(main: &World, journey: Journey, room: Room, drops: Vec<Drop>) -> World {
+    let mut camp = simulate_room(main);
+    camp.insert_resource(journey);
+    camp.init_resource::<Rooms>();
+    camp.insert_resource(room);
+    let tick = coop::tick(main) + 1;
+    camp.run_system_cached_with(start, tick).unwrap();
+    loot::restore_floor(&mut camp.commands(), drops);
+    camp.flush();
+    camp
 }
 
 // A camp has no permanent host. Move its map clock to a room with a
 // participant before ticking again. The new room keeps all its live bodies.
-fn anchor(main: &mut World, camp: &mut World, key: RoomKey) {
+fn anchor(camp: &mut World, key: RoomKey) {
     let mut rooms = camp.remove_resource::<Rooms>().unwrap();
     let mut next = rooms.live.remove(&key).unwrap();
     let previous = camp.resource::<Journey>().scene.at;
-    switch_scene(camp, &mut next);
-    lend::<Camp>(camp, &mut next);
-    std::mem::swap(camp, &mut next);
+    move_resource::<Camp>(camp, &mut next);
+    rotate(camp, &mut next);
     rooms.live.insert(previous, next);
-    in_room(main, camp, |land| rooms.sleep_vacant(land));
+    rooms.sleep_vacant(camp);
     camp.insert_resource(rooms);
 }
 
@@ -107,13 +132,33 @@ pub(super) fn close_empty(main: &mut World, rooms: &mut Rooms) {
             .iter()
             .find(|(_, room)| occupied(room))
         {
-            anchor(main, camp, at);
+            anchor(camp, at);
             return true;
         }
-        if let Err(error) = park_camp(main, id, camp) {
-            warn!("Unable to retain camp {id}: {error}");
+        let state = camp.resource::<Camp>();
+        if state.archive_failed {
+            return true;
         }
-        false
+        match main.resource::<Atlas>().capture_camp(
+            id,
+            camp,
+            Some(&state.vision),
+            host_stats(main).difficulty,
+        ) {
+            Ok(visit) => {
+                main.resource_mut::<Journey>()
+                    .campaign
+                    .write()
+                    .visited
+                    .insert(id.clone(), visit);
+                false
+            }
+            Err(error) => {
+                warn!("Keeping camp {id} in memory after failed capture: {error}");
+                camp.resource_mut::<Camp>().archive_failed = true;
+                true
+            }
+        }
     });
 }
 
@@ -121,7 +166,7 @@ fn arrive(world: &mut World, mut body: PassengerBody, feet: Vec2, via: &LandEntr
     let room = world.resource::<Room>();
     via.arrive_actor(
         room.base,
-        body.downed.is_some(),
+        body.player.stats.downed.is_some(),
         &mut body.player.stats,
         &mut body.player.bag,
         &mut body.player.sats,
@@ -129,15 +174,15 @@ fn arrive(world: &mut World, mut body: PassengerBody, feet: Vec2, via: &LandEntr
         world.resource(),
     );
     body.release_scene();
-    body.combat = 0.;
     body.player.actor = Player::new(feet);
-    body.player.inbox.cross_room();
     body.player.vision = default();
     body.player.vision.enter(
         room,
         world.resource::<Journey>().scene.at,
         &body.player.actor,
     );
+    body.combat = 0.;
+    body.player.inbox.cross_room();
     body.put(world, None);
 }
 
@@ -150,7 +195,14 @@ fn destination(main: &World) -> (RoomKey, Vec2) {
 }
 
 fn move_guests(main: &mut World) {
-    let mut requests = std::mem::take(&mut main.resource_mut::<Journey>().campaign.guest_travel);
+    let mut requests = std::mem::take(
+        &mut main
+            .resource_mut::<Journey>()
+            .campaign
+            .write()
+            .party
+            .guest_travel,
+    );
     requests.sort_by_key(|t| t.0);
     requests.dedup_by_key(|t| t.0);
     for (id, target, via) in requests.drain(..) {
@@ -158,12 +210,21 @@ fn move_guests(main: &mut World) {
             warn!("Travel to {target} refused for {id:?}: {error}");
         }
     }
-    main.resource_mut::<Journey>().campaign.guest_travel = requests;
+    main.resource_mut::<Journey>()
+        .campaign
+        .write()
+        .party
+        .guest_travel = requests;
 }
 
 fn move_one(main: &mut World, id: PlayerId, target: &str, via: &LandEntry) -> Result<(), String> {
-    let source = coop::with_player(main, id, |world, _| world.resource::<Room>().region.clone())
-        .ok_or("absent player")?;
+    let source = std::iter::once(&*main)
+        .chain(main.resource::<Rooms>().camps.values())
+        .find(|land| present_on_map(land, id))
+        .ok_or("absent player")?
+        .resource::<Room>()
+        .region
+        .clone();
     let host_region = &main.resource::<Room>().region;
     let atlas = main.resource::<Atlas>();
     if !atlas.guest_destination(
@@ -173,12 +234,9 @@ fn move_one(main: &mut World, id: PlayerId, target: &str, via: &LandEntry) -> Re
         main.resource(),
         main.resource(),
     ) {
-        coop::with_player(main, id, |world, entity| {
-            world
-                .get_mut::<Focus>(entity)
-                .unwrap()
-                .notify("info/coopTravel");
-        });
+        coop::player_component::<Focus>(main, id)
+            .unwrap()
+            .notify("info/coopTravel");
         return Ok(());
     }
     if target != host_region && !main.resource::<Rooms>().camps.contains_key(target) {
@@ -210,11 +268,10 @@ fn move_one(main: &mut World, id: PlayerId, target: &str, via: &LandEntry) -> Re
     .unwrap()?;
     main.resource_scope(|main, mut rooms: Mut<Rooms>| {
         if let Some(camp) = rooms.camps.get_mut(target) {
-            in_room(main, camp, |camp| {
-                let (at, feet) = camp.resource::<Camp>().entrance;
-                camp.resource_scope(|main, mut rooms: Mut<Rooms>| {
-                    rooms.visit(main, at, |room| arrive(room, body, feet, via));
-                });
+            camp.resource_mut::<Camp>().archive_failed = false;
+            let (at, feet) = camp.resource::<Camp>().entrance;
+            camp.resource_scope(|main, mut rooms: Mut<Rooms>| {
+                rooms.visit(main, at, |room| arrive(room, body, feet, via));
             });
         } else {
             let (to, feet) = destination(main);
@@ -226,98 +283,76 @@ fn move_one(main: &mut World, id: PlayerId, target: &str, via: &LandEntry) -> Re
     Ok(())
 }
 
-struct Occupants {
-    at: RoomKey,
-    bindings: Bindings,
-    guests: Vec<PassengerBody>,
-}
-
+/// Map travel may replace the driver itself. Validate the destination while
+/// the party is intact, then change drivers outside either world's schedules.
 #[derive(Resource)]
-struct Departure {
-    from: String,
-    stay: bool,
-    via: LandEntry,
-    source: Vec<Occupants>,
-    waiting: Vec<Occupants>,
+pub(in crate::play) struct Departure {
+    pub(in crate::play) staying: Option<((RoomKey, Vec2), vision::Vision)>,
+    pub(in crate::play) via: LandEntry,
+    pub(in crate::play) journey: Journey,
+    pub(in crate::play) room: Room,
+    pub(in crate::play) drops: Vec<Drop>,
+    pub(in crate::play) story: StoryState,
+    pub(in crate::play) vision: vision::Vision,
 }
 
-fn gather(world: &mut World) -> Vec<Occupants> {
-    let mut groups = Vec::new();
-    let mut collect = |room: &mut World| {
-        let guests = take_guests(room);
-        if !guests.is_empty() {
-            groups.push(Occupants {
-                at: room.resource::<Journey>().scene.at,
-                bindings: Bindings::capture(room),
-                guests,
-            });
-        }
-    };
-    collect(world);
-    for mut other in std::mem::take(&mut world.resource_mut::<Rooms>().live).into_values() {
-        collect(&mut other);
-    }
-    groups
-}
+impl Departure {
+    pub(in crate::play) fn install(self, main: &mut World, receipts: MessageCursor<ItemTaken>) {
+        let Self {
+            staying,
+            via,
+            journey,
+            room,
+            drops,
+            story,
+            vision,
+        } = self;
 
-fn restore(world: &mut World, groups: Vec<Occupants>) {
-    world.resource_scope(|main, mut rooms: Mut<Rooms>| {
-        for group in groups {
-            rooms.visit(main, group.at, |room| {
-                group.bindings.restore(room, group.guests)
-            });
-        }
-    });
-}
-
-pub(in crate::play) fn depart_host(main: &mut World, target: &str, via: LandEntry) {
-    let from = main.resource::<Room>().region.clone();
-    let stay = main
-        .resource::<PipData>()
-        .destinations
-        .iter()
-        .any(|d| d.id == from && d.base && d.revisit);
-    let source = gather(main);
-    let waiting = main
-        .resource_mut::<Rooms>()
-        .camps
-        .remove(target)
-        .map(|mut camp| gather(&mut camp))
-        .unwrap_or_default();
-    main.insert_resource(Departure {
-        from,
-        stay,
-        via,
-        source,
-        waiting,
-    });
-}
-
-pub(in crate::play) fn arrive_host(main: &mut World) {
-    let Departure {
-        from,
-        stay,
-        via,
-        mut source,
-        waiting,
-    } = main.remove_resource::<Departure>().unwrap();
-    if stay && !source.is_empty() {
-        match open_camp(main, &from) {
-            Ok(mut camp) => {
-                in_room(main, &mut camp, |camp| {
-                    restore(camp, std::mem::take(&mut source))
-                });
-                main.resource_mut::<Rooms>().camps.insert(from, camp);
+        // Keep a live camp and its solvers, including the room under the host.
+        // A travel record supplies the entrance, never replacements for live bodies.
+        let mut camps = std::mem::take(&mut main.resource_mut::<Rooms>().camps);
+        let mut next = if let Some(mut camp) = camps.remove(&room.region) {
+            let at = journey.scene.at;
+            if camp.resource::<Journey>().scene.at != at {
+                camp.resource_scope(|world, mut rooms: Mut<Rooms>| rooms.visit(world, at, |_| ()));
+                anchor(&mut camp, at);
             }
-            Err(error) => warn!("Unable to reopen {from}: {error}"),
+            camp.remove_resource::<Camp>();
+            camp
+        } else {
+            start_land(main, journey, room, drops)
+        };
+        let mut host = PassengerBody::take(main, PlayerId::HOST);
+        host.detach();
+        host.combat = 0.;
+        host.player.vision = vision;
+        host.player.inbox.cross_room();
+        let feet = host.player.actor.feet;
+        move_driver(main, &mut next, receipts);
+        next.insert_resource(story);
+        host.put(&mut next, None);
+        crate::input::reset_session(&mut next);
+        next.write_message(crate::play::save::Loaded::Travel);
+        std::mem::swap(main, &mut next);
+        if let Some((entrance, vision)) = staying {
+            let name = next.resource::<Room>().region.clone();
+            next.insert_resource(Camp {
+                entrance,
+                vision,
+                archive_failed: false,
+            });
+            camps.insert(name, next);
+        } else {
+            let mut guests = take_guests(&mut next);
+            for other in next.resource_mut::<Rooms>().live.values_mut() {
+                guests.extend(take_guests(other));
+            }
+            for body in guests {
+                arrive(main, body, feet, &via);
+            }
         }
+        main.resource_mut::<Rooms>().camps = camps;
     }
-    let host = main.resource::<coop::Session>().seats[0].unwrap();
-    let feet = main.get::<Player>(host).unwrap().feet;
-    for body in source.into_iter().flat_map(|group| group.guests) {
-        arrive(main, body, feet, &via);
-    }
-    restore(main, waiting);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -1,7 +1,7 @@
 //! Window-local cursors from Grafon.createCursors. Winit drives movement
 //! directly, including between frames. The game never moves or grabs the mouse.
 use crate::{
-    client::GuestView,
+    client::{PlayerView, ViewOf},
     motor::Player,
     pip::Menu,
     play::{Focus, Health, Journey, PlayerId, Prop, Vitals},
@@ -11,9 +11,7 @@ use crate::{
 };
 use bevy::{
     prelude::*,
-    window::{
-        CursorIcon, CursorOptions, CursorSystems, CustomCursor, CustomCursorImage, PrimaryWindow,
-    },
+    window::{CursorIcon, CursorOptions, CursorSystems, CustomCursor, CustomCursorImage},
 };
 use std::collections::BTreeMap;
 
@@ -70,7 +68,6 @@ struct Context<'w, 's> {
         's,
         (
             &'static PlayerId,
-            Entity,
             &'static Vitals,
             &'static Focus,
             &'static crate::play::sats::Sats,
@@ -79,7 +76,7 @@ struct Context<'w, 's> {
         With<Player>,
     >,
     #[cfg(feature = "coop")]
-    clients: Query<'w, 's, &'static crate::play::coop::Client>,
+    inspecting: Query<'w, 's, (), With<crate::client::scene::Inspecting>>,
     charges: Query<'w, 's, (&'static crate::play::toss::Toss, Option<&'static Health>)>,
     objects: Query<
         'w,
@@ -94,18 +91,12 @@ struct Context<'w, 's> {
 }
 
 impl Context<'_, '_> {
-    fn shape(&self, id: PlayerId) -> Shape {
-        let Some((_, _actor, stats, focus, sats, senses)) =
-            self.players.iter().find(|(owner, ..)| **owner == id)
-        else {
+    fn shape(&self, actor: Entity) -> Shape {
+        let Ok((&id, stats, focus, sats, senses)) = self.players.get(actor) else {
             return Shape::Arrow;
         };
         #[cfg(feature = "coop")]
-        if self
-            .clients
-            .get(_actor)
-            .is_ok_and(crate::play::coop::Client::inspecting)
-        {
+        if self.inspecting.contains(actor) {
             return Shape::Arrow;
         }
         if self.clock.is_paused()
@@ -115,7 +106,7 @@ impl Context<'_, '_> {
                 .for_actor(id)
                 .is_some_and(|s| s.input_blocked() || s.pose().is_some())
             || sats.planning()
-            || stats.health <= 0.
+            || !stats.active()
         {
             return Shape::Arrow;
         }
@@ -201,30 +192,25 @@ fn apply(mut target: EntityWorldMut, request: Option<(Shape, u32, &CursorIcon)>)
     ));
 }
 
-type Windows<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static Window,
-        &'static CursorOptions,
-        Option<&'static CursorIcon>,
-        Option<&'static GuestView>,
-        Option<&'static Installed>,
-    ),
-    Or<(With<PrimaryWindow>, With<GuestView>)>,
->;
-
 fn update(
     mut commands: Commands,
-    windows: Windows,
+    views: Query<(&ViewOf, &PlayerView)>,
+    windows: Query<(
+        &Window,
+        &CursorOptions,
+        Option<&CursorIcon>,
+        Option<&Installed>,
+    )>,
     context: Context,
     prefs: Res<crate::options::GameOptions>,
     server: Res<Artwork>,
     images: Res<Assets<Image>>,
     mut sheets: Local<BTreeMap<u32, Handle<Image>>>,
 ) {
-    for (entity, window, options, current, guest, installed) in &windows {
+    for (&ViewOf(entity), view) in &views {
+        let Ok((window, options, current, installed)) = windows.get(entity) else {
+            continue;
+        };
         if prefs.system_cursor
             || !window.visible
             || !window.focused
@@ -241,7 +227,7 @@ fn update(
         // The native backend accepts physical pixels. Keep cursor size independent
         // of camera zoom and refresh the sheet only on a monitor scale change.
         let percent = (window.scale_factor() * 4.).round().clamp(4., 20.) as u32 * 25;
-        let shape = context.shape(GuestView::seat(guest));
+        let shape = context.shape(view.operator);
         if let Some(active) = installed
             && (current != Some(&active.icon)
                 || (active.shape == shape && active.percent == percent))
@@ -319,7 +305,7 @@ mod tests {
             .spawn((PlayerId(1), Player::new(Vec2::X), Vitals::new(default())))
             .id();
         world.get_mut::<Focus>(guest).unwrap().carried = Some(Entity::PLACEHOLDER);
-        let cursors = |context: Context| [PlayerId::HOST, PlayerId(1)].map(|id| context.shape(id));
+        let cursors = move |context: Context| [host, guest].map(|actor| context.shape(actor));
         assert_eq!(
             world.run_system_once(cursors).unwrap(),
             [Shape::Target, Shape::Action]

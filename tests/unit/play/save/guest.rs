@@ -43,7 +43,6 @@ fn start(source: CoopStart<'_>) -> App {
 #[test]
 #[ignore = "requires compiled gameplay data"]
 fn custom_party_reopens_the_host_world_and_each_players_own_character() {
-    use bevy::ecs::system::RunSystemOnce;
     let folder = Path::new(".build/temp/tests/party");
     std::fs::create_dir_all(folder).unwrap();
     let host_path = folder.join("host.rrsav");
@@ -72,10 +71,13 @@ fn custom_party_reopens_the_host_world_and_each_players_own_character() {
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .triggers
         .insert("openland_random_plant".into());
-    world.resource_mut::<Journey>().travel = Some(("random_plant".into(), LandEntry::WorldMap));
-    world.run_system_once(travel).unwrap();
+    world.resource_mut::<Journey>().land.travel =
+        Some(("random_plant".into(), LandEntry::WorldMap));
+    world.resource_mut::<StoryState>().depart_in_blackout();
+    travel::change_map(world);
     world.insert_resource(StoryState::default());
     assert_eq!(world.resource::<Room>().region, "random_plant");
     // A host in a temporary floor must export the occupied camp as it is
@@ -116,6 +118,7 @@ fn custom_party_reopens_the_host_world_and_each_players_own_character() {
         world
             .resource::<Journey>()
             .campaign
+            .read()
             .triggers
             .contains("openland_random_plant")
     );
@@ -153,7 +156,7 @@ fn multiplayer_host_exports_without_overwriting_a_slot() {
     world
         .resource_mut::<Time<Fixed>>()
         .advance_by(Duration::from_secs(10));
-    world.init_resource::<coop::Session>();
+    world.init_resource::<coop::Rules>();
     world.init_resource::<Time<Virtual>>();
     world.init_resource::<Opening>();
     world.init_resource::<Messages<LevelUp>>();

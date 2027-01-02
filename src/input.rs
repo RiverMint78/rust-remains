@@ -118,17 +118,6 @@ pub(crate) fn cursor_event(event: &WindowEvent) -> Option<(Entity, Option<Vec2>)
     }
 }
 
-#[cfg(all(feature = "client", feature = "coop"))]
-pub(crate) fn event_window(event: &WindowEvent) -> Option<Entity> {
-    match event {
-        WindowEvent::WindowFocused(e) => Some(e.window),
-        WindowEvent::KeyboardInput(e) => Some(e.window),
-        WindowEvent::MouseButtonInput(e) => Some(e.window),
-        WindowEvent::MouseWheel(e) => Some(e.window),
-        _ => cursor_event(event).map(|(window, _)| window),
-    }
-}
-
 pub(crate) fn lost_focus(event: &WindowEvent) -> bool {
     matches!(event, WindowEvent::KeyboardFocusLost(_))
         || matches!(event, WindowEvent::WindowFocused(focus) if !focus.focused)
@@ -140,17 +129,10 @@ impl InputButton {
     }
 
     pub(crate) fn event(event: &WindowEvent) -> Option<(Self, ButtonState)> {
-        Self::window_event(event).map(|(_, button, state)| (button, state))
-    }
-
-    pub(crate) fn window_event(event: &WindowEvent) -> Option<(Entity, Self, ButtonState)> {
         match event {
-            WindowEvent::KeyboardInput(k) if !k.repeat => {
-                Some((k.window, Self::Key(k.key_code), k.state))
-            }
-            WindowEvent::MouseButtonInput(b) => Some((b.window, Self::Mouse(b.button), b.state)),
+            WindowEvent::KeyboardInput(k) if !k.repeat => Some((Self::Key(k.key_code), k.state)),
+            WindowEvent::MouseButtonInput(b) => Some((Self::Mouse(b.button), b.state)),
             WindowEvent::MouseWheel(w) if w.y != 0. => Some((
-                w.window,
                 if w.y > 0. {
                     Self::WheelUp
                 } else {
@@ -256,7 +238,7 @@ impl Edge {
 }
 
 /// This seat receives fixed steps from its client instead of this window.
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub(crate) struct Streamed;
 
 #[derive(Component, Debug, Default, Clone)]
@@ -305,14 +287,6 @@ impl Controls {
         self.held = held & !consumed;
     }
 
-    #[cfg(feature = "coop")]
-    pub(crate) fn retain_movement(&mut self) {
-        let keep = Action::mask(MOVEMENT);
-        self.held &= keep;
-        self.consumed &= keep;
-        self.edges.clear();
-    }
-
     #[cfg(test)]
     pub(crate) fn holding(actions: &[Action]) -> Self {
         Self {
@@ -349,21 +323,22 @@ impl Controls {
         self.mask_step(mask);
     }
 
-    /// A later action can end a held command after its current invocation.
-    /// Leave the current step's press and held state available to the reader.
-    #[cfg(feature = "physics")]
-    pub(crate) fn consume_after_step(&mut self, action: Action) {
-        self.consumed |= self.held & action.bit();
-    }
-
     fn mask_step(&mut self, mask: u64) {
         self.held &= !mask;
         self.edges.retain_mut(|edge| edge.visible_without(mask));
     }
+}
+
+#[cfg(feature = "physics")]
+impl Controls {
+    /// A later action can end a held command after its current invocation.
+    /// Leave the current step's press and held state available to the reader.
+    pub(crate) fn consume_after_step(&mut self, action: Action) {
+        self.consumed |= self.held & action.bit();
+    }
 
     /// Redirect this step only. Keep the modifiers of clicks that began and
     /// ended between physics ticks, just as for a physical punch key.
-    #[cfg(feature = "physics")]
     pub(crate) fn unarmed_attack(&mut self) {
         use Action::{Attack, Punch};
         let redirect = |mask: &mut u64| {
@@ -380,7 +355,6 @@ impl Controls {
         }
     }
 
-    #[cfg(feature = "physics")]
     pub(crate) fn suppress_camp_actions(&mut self) {
         use Action::*;
         self.consume(&[Attack, Punch, Magic, Throw, Crack]);
@@ -389,7 +363,6 @@ impl Controls {
         self.mask_step(Telekinesis.bit());
     }
 
-    #[cfg(feature = "physics")]
     fn block_weapon_commands(&mut self, form_action: bool, mut mask: u64) {
         // In the two alternate forms F restores the player or teleports.
         // The motor leaves the form's action to its own handler.
@@ -399,7 +372,6 @@ impl Controls {
         self.mask_step(mask | Action::Throw.bit() | Action::Magic.bit() | Action::Reload.bit());
     }
 
-    #[cfg(feature = "physics")]
     pub(crate) fn suppress_attacks(&mut self, form_action: bool) {
         self.compulsion = None;
         // UnitPlayer.control keeps movement, item shortcuts and independent
@@ -407,26 +379,22 @@ impl Controls {
         self.block_weapon_commands(form_action, Action::Attack.bit() | Action::Sats.bit());
     }
 
-    #[cfg(feature = "physics")]
     pub(crate) fn compel(&mut self, attack: Compulsion, form_action: bool) {
         self.compulsion = Some(attack);
         self.automatic_consumed = false;
         self.block_weapon_commands(form_action, 0);
     }
 
-    #[cfg(feature = "physics")]
     pub(crate) fn automatic(&self) -> bool {
         !self.suppressed && !self.automatic_consumed && self.compulsion.is_some_and(|a| a.active)
     }
 
-    #[cfg(feature = "physics")]
     pub(crate) fn attacking(&self) -> bool {
         self.active(Action::Attack) || self.automatic()
     }
 
     /// A primary action spent cancelling targeting cannot fire in the same
     /// step. The next step still sees the original involuntary trigger.
-    #[cfg(feature = "physics")]
     pub(crate) fn consume_attack(&mut self) {
         self.consume(&[Action::Attack]);
         self.automatic_consumed = true;
@@ -434,18 +402,18 @@ impl Controls {
 
     /// Ignore this fixed step only. ApplyControls supplies any buttons that
     /// are still held on the next step, without inventing another press.
-    #[cfg(feature = "physics")]
     pub(crate) fn suppress_step(&mut self) {
         self.suppressed = true;
         self.held = 0;
         self.edges.clear();
     }
 
-    #[cfg(feature = "physics")]
     pub(crate) fn suppressed(&self) -> bool {
         self.suppressed
     }
+}
 
+impl Controls {
     pub fn held(&self, action: Action) -> bool {
         self.held & action.bit() != 0
     }
@@ -588,42 +556,82 @@ impl Controls {
     }
 }
 
-// Only ongoing locomotion survives a gap in the command stream. Jump
-// and hover are sustained actions too; a new jump still requires an edge.
 #[cfg(feature = "coop")]
-const MOVEMENT: &[Action] = {
-    use Action::*;
-    &[Left, Right, Up, Down, Run, Jump, Hover]
-};
+pub(crate) use stream::Step;
 
+// The client sends physical input once per fixed step. Prediction and
+// simulation consume the same edges, including taps between two steps.
 #[cfg(feature = "coop")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Step {
-    pickups: crate::options::PickupFilter,
-    held: u64,
-    edges: Vec<Edge>,
-    pub cursor: Option<Vec2>,
-    separate_hover: bool,
-}
+mod stream {
+    use super::*;
 
-#[cfg(feature = "coop")]
-impl Step {
-    pub fn apply(&self, controls: &mut Controls) {
-        controls.suppressed = false;
-        controls.separate_hover = self.separate_hover;
-        controls.pickups = self.pickups;
-        controls.read_step(self.held, &self.edges);
+    // Only ongoing locomotion survives a gap in the command stream. Jump
+    // and hover are sustained actions too; a new jump still requires an edge.
+    const MOVEMENT: &[Action] = {
+        use Action::*;
+        &[Left, Right, Up, Down, Run, Jump, Hover]
+    };
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Step {
+        pickups: crate::options::PickupFilter,
+        held: u64,
+        edges: Vec<Edge>,
+        pub cursor: Option<Vec2>,
+        separate_hover: bool,
     }
 
-    pub fn release(&mut self) {
-        self.held = 0;
-        self.cursor = None;
-        self.edges.clear();
+    impl Step {
+        pub fn apply(&self, controls: &mut Controls) {
+            controls.suppressed = false;
+            controls.separate_hover = self.separate_hover;
+            controls.pickups = self.pickups;
+            controls.read_step(self.held, &self.edges);
+        }
+
+        pub fn release(&mut self) {
+            self.held = 0;
+            self.cursor = None;
+            self.edges.clear();
+        }
+
+        pub fn movement_only(&mut self) {
+            self.held &= Action::mask(MOVEMENT);
+            self.edges.clear();
+        }
     }
 
-    pub fn movement_only(&mut self) {
-        self.held &= Action::mask(MOVEMENT);
-        self.edges.clear();
+    impl Controls {
+        pub(crate) fn retain_movement(&mut self) {
+            let keep = Action::mask(MOVEMENT);
+            self.held &= keep;
+            self.consumed &= keep;
+            self.edges.clear();
+        }
+    }
+
+    impl Pending {
+        pub(crate) fn cross_room(&mut self) {
+            self.down.retain(|_, a| MOVEMENT.contains(a));
+            self.held &= Action::mask(MOVEMENT);
+            self.last_release.clear();
+            self.edges.clear();
+        }
+
+        pub(crate) fn take_step(
+            &mut self,
+            cursor: Option<Vec2>,
+            separate_hover: bool,
+            pickups: crate::options::PickupFilter,
+        ) -> Step {
+            Step {
+                pickups,
+                held: self.held,
+                edges: std::mem::take(&mut self.edges),
+                cursor,
+                separate_hover,
+            }
+        }
     }
 }
 
@@ -678,30 +686,6 @@ impl ViewButtons {
 }
 
 impl Pending {
-    #[cfg(feature = "coop")]
-    pub(crate) fn cross_room(&mut self) {
-        self.down.retain(|_, a| MOVEMENT.contains(a));
-        self.held &= Action::mask(MOVEMENT);
-        self.last_release.clear();
-        self.edges.clear();
-    }
-
-    #[cfg(feature = "coop")]
-    pub(crate) fn take_step(
-        &mut self,
-        cursor: Option<Vec2>,
-        separate_hover: bool,
-        pickups: crate::options::PickupFilter,
-    ) -> Step {
-        Step {
-            pickups,
-            held: self.held,
-            edges: std::mem::take(&mut self.edges),
-            cursor,
-            separate_hover,
-        }
-    }
-
     fn cancel(&mut self, controls: &mut Controls) {
         self.down.clear();
         self.held = 0;
@@ -853,9 +837,6 @@ pub(crate) struct UiCapture {
     pub streaming: bool,
     pub selecting: bool,
     pub selector_through: Option<usize>,
-    /// Suppress global shortcuts while the player assigns the next button.
-    #[cfg(feature = "client")]
-    pub rebinding: bool,
     #[cfg(feature = "client")]
     pub console: bool,
     /// The primary seat owns the campaign panels, not the simulation clock.
@@ -870,6 +851,18 @@ impl UiCapture {
             || self.through.is_some_and(|last| id <= last)
             || self.selector_through.is_some_and(|last| id <= last)
     }
+}
+
+/// Clicks use the camera as drawn. Continuous aim is reprojected every
+/// simulation step as the room scrolls.
+#[cfg(feature = "client")]
+pub(crate) type InputCamera<'w, 's> =
+    Option<Single<'w, 's, (&'static Camera, &'static GlobalTransform), crate::client::MainCamera>>;
+
+#[cfg(feature = "client")]
+pub(crate) fn world_point(camera: &InputCamera, pixel: Option<Vec2>) -> Option<Vec2> {
+    let &(view, transform) = camera.as_deref()?;
+    view.viewport_to_world_2d(transform, pixel?).ok()
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -900,10 +893,7 @@ fn collect(
     time: Res<Time<Virtual>>,
     bindings: Res<Bindings>,
     capture: Capture,
-    #[cfg(feature = "client")] camera: Query<
-        (&Camera, &GlobalTransform),
-        crate::client::MainCamera,
-    >,
+    #[cfg(feature = "client")] camera: InputCamera,
 ) {
     let (mut controls, mut pending) = capture.input.into_inner();
     let (window, mut view) = capture.view.map(Single::into_inner).unzip();
@@ -919,18 +909,12 @@ fn collect(
         controls.separate_hover = bindings.separate_hover();
     }
     #[cfg(feature = "client")]
-    let planning = capture.sats.as_ref().is_some_and(|sats| sats.planning());
-    // Clicks belong to the view on screen. The simulation reprojects the
-    // held pointer each step as the room scrolls.
-    #[cfg(feature = "client")]
-    let camera = camera.single().ok();
-    #[cfg(feature = "client")]
-    let project = |pos| {
-        let (view, transform) = camera?;
-        view.viewport_to_world_2d(transform, pos).ok()
-    };
+    let (planning, project) = (
+        capture.sats.as_ref().is_some_and(|sats| sats.planning()),
+        |pixel| world_point(&camera, pixel),
+    );
     #[cfg(not(feature = "client"))]
-    let (planning, project) = (false, |_: Vec2| None);
+    let (planning, project) = (false, |_: Option<Vec2>| None);
     if let Some(view) = &mut view {
         view.zooms = 0;
         if !planning && (paused || pending.story_blocked || capture.ui.through.is_some()) {
@@ -990,7 +974,7 @@ fn collect(
             view.button(button, state, &bindings);
         }
         if playable {
-            let point = view.as_ref().and_then(|v| v.cursor).and_then(project);
+            let point = project(view.as_ref().and_then(|v| v.cursor));
             pending.button(button, state, &bindings, time.elapsed(), point);
         }
     }
@@ -998,7 +982,7 @@ fn collect(
     if let Some(mut pointer) = capture.pointer
         && camera.is_some()
     {
-        pointer.0 = view.as_ref().and_then(|v| v.cursor).and_then(project);
+        pointer.0 = project(view.as_ref().and_then(|v| v.cursor));
     }
 }
 

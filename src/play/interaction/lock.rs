@@ -58,7 +58,7 @@ impl Object {
                 .find(GoodKind::Item, &self.lock_key, 0)
                 .is_some_and(|id| {
                     #[cfg(feature = "coop")]
-                    if _journey.campaign.host_keys.contains(&id) {
+                    if _journey.campaign.read().party.host_keys.contains(&id) {
                         return true;
                     }
                     bag.quantity(id) > 0

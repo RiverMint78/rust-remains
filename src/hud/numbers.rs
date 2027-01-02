@@ -43,7 +43,7 @@ impl NumberKind {
             Self::Status(..) => "numb5",
             Self::MagicHealth => "numb6",
             Self::Radiation => "numb7",
-            Self::Experience => "numb8",
+            Self::Experience(_) => "numb8",
             Self::Miss(_) | Self::CreatureMiss(_) => "numb10",
         }
     }
@@ -228,7 +228,6 @@ pub(super) struct View<'w> {
     art: Res<'w, crate::vector::Artwork>,
     font: Res<'w, UiFont>,
     language: Res<'w, Language>,
-    ui: Res<'w, UiScale>,
     menu: Res<'w, crate::pip::Menu>,
 }
 
@@ -252,6 +251,9 @@ pub(super) fn draw(
         let hz = f64::from(REFERENCE_HZ);
         let mode = view.preferences.damage;
         for &hit in &hits {
+            if matches!(hit.kind, NumberKind::Experience(owner) if owner != actors.seat) {
+                continue;
+            }
             // Unit.udarBullet. A miss must not reveal a target to a player
             // who cannot see it, even when their teammate has line of sight.
             if matches!(hit.kind, NumberKind::CreatureMiss(_))
@@ -303,7 +305,7 @@ pub(super) fn draw(
                 NumberKind::MagicHealth | NumberKind::Regeneration => {
                     (format!("+{amount}"), 1., 1.)
                 }
-                NumberKind::Experience => (format!("+{amount}xp"), 1.5, 0.5),
+                NumberKind::Experience(_) => (format!("+{amount}xp"), 1.5, 0.5),
                 kind if kind.critical() => (amount.to_string(), CRITICAL_SCALE, 1.),
                 _ => (amount.to_string(), 1., 1.),
             };
@@ -356,7 +358,7 @@ pub(super) fn draw(
                 tr,
                 number.point(now),
                 number.offset,
-                view.ui.0,
+                super::camera_scale(camera),
                 view.menu.open_for(actors.seat),
             );
             true
@@ -408,7 +410,7 @@ fn blocked_damage_extends_the_group_without_repainting_a_sneak_hit() {
     assert!(!labels.suppressed(&miss(10.), DamageDisplay::Grouped));
     assert!(!labels.suppressed(&miss(9.), DamageDisplay::Individual));
     assert!(labels.suppressed(&hit(0., 3., false, false), DamageDisplay::Hidden));
-    assert!(NumberKind::Experience.visible(DamageDisplay::Hidden));
+    assert!(NumberKind::Experience(PlayerId::HOST).visible(DamageDisplay::Hidden));
     assert!(NumberKind::Regeneration.visible(DamageDisplay::Hidden));
     assert!(NumberKind::PinkCloud.visible(DamageDisplay::Hidden));
     assert!(labels.active.is_empty());

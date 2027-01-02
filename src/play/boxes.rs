@@ -1,7 +1,7 @@
 //! Movable scenery never blocks the player motor. Avian solves body contacts,
 //! then Box.attDrop handles impacts with characters separately.
 use super::*;
-use crate::creature::{Brain, CreatureData, Senses};
+use crate::creature::{Brain, CreatureData, Senses, Stats};
 use crate::{
     physics::{rect_contact_normal, rotated_size},
     room::BodyPlacement,
@@ -28,6 +28,20 @@ pub(super) use water::pickup_immersion;
 pub(super) fn install(app: &mut App) {
     rest::install(app);
     barrel::install(app);
+}
+
+pub(super) fn impact_speed2(velocity: Vec2) -> f32 {
+    velocity.length_squared() / SPEED_UNIT.powi(2)
+}
+
+// Remains lose their former allegiance, even if the thrower is an ally.
+pub(super) fn friendly_throw(
+    owner: Option<Lifter>,
+    target: &crate::room::Object,
+    stats: &Stats,
+    alive: bool,
+) -> bool {
+    alive && owner.is_some_and(|f| f.faction() == stats.faction_for(target))
 }
 
 impl crate::room::Object {
@@ -199,6 +213,17 @@ impl Falling {
         self.launched = true;
         self.lifter = Some(lifter);
         self.launch_overlaps.clear();
+    }
+
+    // Clear the release exception on separation, including during slow steps
+    // or while a unit is immune. Its next approach is a fresh contact.
+    pub(super) fn update_overlaps(
+        &mut self,
+        mut bounds: impl FnMut(usize) -> Option<(Vec2, Vec2)>,
+        touches: impl Fn(Vec2, Vec2) -> bool,
+    ) {
+        self.launch_overlaps
+            .retain(|&i| bounds(i).is_some_and(|(at, size)| touches(at, size)));
     }
 
     pub(super) fn finish_impact(&mut self) -> Option<PlayerId> {
@@ -743,24 +768,23 @@ pub(super) fn contacts(
             continue;
         }
         // Box.attDrop samples the speed once for the creature pass.
-        let speed2 = body.velocity.length_squared() / SPEED_UNIT.powi(2);
+        let speed2 = impact_speed2(body.velocity.0);
         let center = body.position.0;
-        // Release the exception on actual separation, even if this step is
-        // too slow to hurt anything or the unit is temporarily immune.
-        fall.launch_overlaps.retain(|&index| {
+        let collider = body.collider;
+        let rotation = *body.rotation;
+        let contact = |at, size| obj.body_contact(|| collider, center, rotation, at, size);
+        let overlaps = |at, size| contact(at, size).is_some();
+        let bounds = |index: usize| {
             let target = &room.objects[index];
-            let bounds = creatures
+            creatures
                 .iter()
                 .find(|unit| unit.prop.0 == index)
                 .and_then(|unit| {
                     target.impact_bounds((unit.position, unit.low), Some(unit.health), unit.remains)
                 })
-                .or_else(|| targets.bounds(index, target));
-            bounds.is_some_and(|(at, size)| {
-                obj.body_contact(|| body.collider, center, *body.rotation, at, size)
-                    .is_some()
-            })
-        });
+                .or_else(|| targets.bounds(index, target))
+        };
+        fall.update_overlaps(bounds, overlaps);
         // Preserve the motor's pass-through behavior. A new approach can
         // shove the player once, independently of the damage cooldown.
         let previous = std::mem::take(&mut fall.touching_players);
@@ -771,16 +795,14 @@ pub(super) fn contacts(
             for (player, senses) in &mut players {
                 let id = *player.id;
                 let actor = &player.actor;
-                if player.stats.health <= 0.
+                if !player.stats.active()
                     || out.story.controls(id)
                     || actor.riding.is_some_and(|(id, _)| id == body.entity)
                 {
                     continue;
                 }
                 let (at, size) = actor.bounds(&room);
-                let Some(normal) =
-                    obj.body_contact(|| body.collider, center, *body.rotation, at, size)
-                else {
+                let Some(normal) = contact(at, size) else {
                     continue;
                 };
                 if previous.contains(&id) {
@@ -838,10 +860,6 @@ pub(super) fn contacts(
             continue;
         }
         let velocity = &mut body.velocity.0;
-        let overlaps = |at, size| {
-            obj.body_contact(|| body.collider, center, *body.rotation, at, size)
-                .is_some()
-        };
         for mut unit in &mut creatures {
             let target = &room.objects[unit.prop.0];
             if !target.enabled
@@ -859,9 +877,7 @@ pub(super) fn contacts(
                 continue;
             }
             let species = &data.entries[&target.id];
-            if unit.remains.is_none()
-                && owner.is_some_and(|f| f.faction() == species.stats.faction_for(target))
-            {
+            if friendly_throw(owner, target, &species.stats, unit.remains.is_none()) {
                 continue;
             }
             let player_throw = owner.take().and_then(Lifter::player);

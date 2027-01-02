@@ -530,7 +530,7 @@ impl Turret {
     }
 
     fn can_target_player(&self, id: PlayerId, stats: &Vitals, senses: &Senses) -> bool {
-        stats.health > 0. && !senses.pacifies(self.hostility.player(id))
+        stats.active() && !senses.pacifies(self.hostility.player(id))
     }
 
     fn sees_player(
@@ -1073,7 +1073,7 @@ pub(super) fn update(
         let sleeping = !obj.enabled || obj.turret_sleeping();
         let mut targets_player = false;
         for (target, &id, _, vitals, mut senses) in &mut players {
-            if vitals.health <= 0. || protected(id) {
+            if !vitals.active() || protected(id) {
                 turret.player_vanished(id);
             }
             let enemy = hostile && !protected(id) && turret.can_target_player(id, vitals, &senses);

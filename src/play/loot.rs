@@ -3,6 +3,10 @@
 use super::*;
 use bevy::ecs::query::ReleaseStateQueryData;
 mod autotake;
+#[cfg(feature = "coop")]
+mod party;
+#[cfg(feature = "coop")]
+pub(super) use party::{HostPickup, install};
 mod physics;
 mod pools;
 #[cfg(feature = "client")]
@@ -559,38 +563,52 @@ impl Journey {
         key: crate::room::RoomKey,
         data: &PipData,
     ) -> f32 {
-        self.campaign.runs.get(&room.region).map_or_else(
-            || {
-                self.region.scaled_level.map_or_else(
-                    || data.loot_pools[room.loot_region()].difficulty,
-                    |level| level as f32,
-                )
-            },
-            |run| run.room_difficulty(room, key, self.region.difficulty_per_row),
-        )
+        self.campaign
+            .read()
+            .loot_difficulty(&self.land.region, room, key, data)
     }
+}
 
+impl journey::LandState {
     pub(super) fn loot_limit(&self) -> f32 {
         self.loot_level as f32 + 3.
     }
 }
 
-impl LootRolls {
-    fn search<'a, 'w, 's>(
-        &'a mut self,
+impl journey::CampaignState {
+    pub(super) fn loot_difficulty(
+        &self,
+        region: &crate::room::Region,
+        room: &Room,
+        key: crate::room::RoomKey,
+        data: &PipData,
+    ) -> f32 {
+        self.run_difficulty(room, key, region.difficulty_per_row)
+            .unwrap_or_else(|| {
+                region.scaled_level.map_or_else(
+                    || data.loot_pools[room.loot_region()].difficulty,
+                    |level| level as f32,
+                )
+            })
+    }
+}
+
+impl<'a, 'w, 's> Search<'a, 'w, 's> {
+    fn new(
+        rng: &'a mut fastrand::Rng,
         (source, center): (usize, Vec2),
         (difficulty, limit): (f32, f32),
         limits: &'a mut BTreeMap<String, u32>,
         data: &'a PipData,
         stats: &'a Vitals,
         destination: Destination<'a, 'w, 's>,
-    ) -> Search<'a, 'w, 's> {
-        Search {
+    ) -> Self {
+        Self {
             data,
             difficulty,
             limit,
             source,
-            rng: &mut self.0,
+            rng,
             center,
             stats,
             destination,
@@ -602,7 +620,9 @@ impl LootRolls {
             remark: None,
         }
     }
+}
 
+impl LootRolls {
     pub(crate) fn actor(
         &mut self,
         commands: &mut Commands,
@@ -612,10 +632,14 @@ impl LootRolls {
         stats: &Vitals,
         journey: &mut Journey,
     ) {
-        self.search(
+        Search::new(
+            &mut self.rng(),
             (source, center),
-            (journey.room_difficulty(room, data), journey.loot_limit()),
-            &mut journey.campaign.book_drops,
+            (
+                journey.room_difficulty(room, data),
+                journey.land.loot_limit(),
+            ),
+            &mut journey.campaign.write().book_drops,
             data,
             stats,
             Destination::Current(commands),
@@ -634,6 +658,7 @@ impl LootRolls {
         opener: Opener,
         items: &mut Vec<Drop>,
     ) -> u32 {
+        let mut rng = self.rng();
         let mut xp = 0;
         for (index, obj) in room.objects.iter().enumerate() {
             if !obj.is_loot_container() || !obj.has_loot() {
@@ -642,7 +667,8 @@ impl LootRolls {
             let center = obj.center.into();
             if obj.prize {
                 xp += obj.opening_xp(center).map_or(0, |xp| xp.amount);
-                self.search(
+                Search::new(
+                    &mut rng,
                     (index, center),
                     scale,
                     limits,
@@ -655,7 +681,7 @@ impl LootRolls {
                 // Protect the unique delivery, never the rest of a side chest.
                 for spec in &obj.contents {
                     if matches!(spec.origin, LootOrigin::TrialDelivery) {
-                        items.push(Drop::spill(spec.clone(), center, &mut self.0));
+                        items.push(Drop::spill(spec.clone(), center, &mut rng));
                     }
                 }
             }
@@ -750,13 +776,17 @@ pub(super) fn empty(
     if !room.objects[index].has_loot() {
         return;
     }
-    let mut search = tick.rolls.search(
+    let mut rng = tick.rolls.rng();
+    let scale = (
+        journey.room_difficulty(room, &tick.data),
+        journey.land.loot_limit(),
+    );
+    let mut campaign = journey.campaign.write();
+    let mut search = Search::new(
+        &mut rng,
         (index, center),
-        (
-            journey.room_difficulty(room, &tick.data),
-            journey.loot_limit(),
-        ),
-        &mut journey.campaign.book_drops,
+        scale,
+        &mut campaign.book_drops,
         &tick.data,
         opener.stats,
         Destination::Current(commands),
@@ -790,7 +820,9 @@ pub(super) fn offscreen_loot(
     }
     let start = floor.len();
     let mut ambush = None;
-    let mut search = rolls.search(
+    let mut rng = rolls.rng();
+    let mut search = Search::new(
+        &mut rng,
         (index, center),
         scale,
         limits,
@@ -844,7 +876,6 @@ pub(crate) enum Acquisition<'a> {
     },
     Gift,
     Reward,
-    #[cfg(feature = "client")]
     Purchase(f32),
 }
 
@@ -852,7 +883,7 @@ impl Acquisition<'_> {
     // Trial saves settle a copy of the drop stream, including salvage.
     fn salvage_roll(&mut self) -> f32 {
         match self {
-            Self::Drop { rolls, .. } => rolls.0.f32(),
+            Self::Drop { rolls, .. } => rolls.rng().f32(),
             _ => fastrand::f32(),
         }
     }
@@ -887,7 +918,6 @@ impl ItemTaken {
         let (condition, action_blocked) = match source {
             Acquisition::Drop { condition, .. } => (condition, false),
             Acquisition::Gift | Acquisition::Reward => (1., false),
-            #[cfg(feature = "client")]
             Acquisition::Purchase(condition) => (condition, true),
         };
         let def = catalog.get(self.id);
@@ -922,7 +952,7 @@ impl ItemTaken {
                 {
                     let count = data.entry(catalog.get(ammo)).pickup_count;
                     if count > 0 {
-                        bag.add_stack(ammo, rolls.0.u32(1..=count));
+                        bag.add_stack(ammo, rolls.rng().u32(1..=count));
                     }
                 }
                 if *reveal_hidden && bag.hidden(owned) {
@@ -960,7 +990,6 @@ impl ItemTaken {
                 line.item = Some(self.id);
                 line.value = Some(self.count);
             }
-            #[cfg(feature = "client")]
             Acquisition::Purchase(_) => {
                 if matches!(entry.category.as_str(), "scheme" | "book") {
                     focus.stack_notice(self.id, self.count, &entry.category);
@@ -1011,100 +1040,6 @@ impl ItemTaken {
     }
 }
 
-#[cfg(feature = "coop")]
-/// Only forward the stack. Its pickup script and source index belong to
-/// the room where the guest found it.
-#[derive(Message)]
-pub(super) struct HostPickup(Id, u32);
-
-#[cfg(feature = "coop")]
-pub(super) fn install(app: &mut App) {
-    app.add_message::<HostPickup>();
-    app.add_systems(FixedFirst, share_host_access.in_set(Authority::Campaign))
-        .add_systems(
-            FixedLast,
-            give_host_pickups
-                .after(journey::offscreen::step)
-                .before(quests::resolve)
-                .in_set(Authority::Campaign)
-                .run_if(on_message::<HostPickup>),
-        );
-}
-
-// Journey visits every active room. Guests can use the host's keys and
-// roll a new field shop from the host's barter level even in another room.
-#[cfg(feature = "coop")]
-fn share_host_access(
-    host: crate::LocalActor<&Inventory>,
-    #[cfg(feature = "client")] stats: crate::LocalActor<&Vitals>,
-    mut journey: ResMut<Journey>,
-    catalog: Res<Catalog>,
-    data: Res<PipData>,
-    mut keys: Local<Option<Vec<Id>>>,
-) {
-    #[cfg(feature = "client")]
-    {
-        journey.campaign.host_barter = stats.bonuses.value("barterLvl", 0.);
-    }
-    let keys = keys.get_or_insert_with(|| {
-        data.entries[&GoodKind::Item]
-            .values()
-            .filter(|entry| entry.category == "key")
-            .filter_map(|entry| catalog.find(GoodKind::Item, &entry.id, 0))
-            .collect()
-    });
-    journey.campaign.host_keys.clear();
-    journey
-        .campaign
-        .host_keys
-        .extend(keys.iter().copied().filter(|&id| host.quantity(id) > 0));
-}
-
-#[cfg(feature = "coop")]
-fn give_host_pickups(
-    mut pending: ResMut<Messages<HostPickup>>,
-    host: crate::LocalActor<(&Player, &Vitals, &mut Inventory, &mut Focus)>,
-    catalog: Res<Catalog>,
-    data: Res<PipData>,
-    time: Res<Time<Real>>,
-    mut taken: MessageWriter<ItemTaken>,
-) {
-    let (player, stats, mut bag, mut focus) = host.into_inner();
-    for HostPickup(id, count) in pending.drain() {
-        let pickup = ItemTaken {
-            owner: PlayerId::HOST,
-            id,
-            count,
-            feet: Some(player.feet),
-        };
-        pickup
-            .acquire(
-                (&catalog, &data),
-                (stats, &mut bag),
-                time.elapsed(),
-                &mut focus,
-                Acquisition::Gift,
-            )
-            .expect("validated story pickup");
-        taken.write(pickup);
-    }
-}
-
-#[cfg(feature = "coop")]
-impl Drop {
-    fn belongs_to_host(&self, data: &PipData) -> bool {
-        if self.kind != GoodKind::Item {
-            return false;
-        }
-        let entry = &data.entries[&self.kind][&self.id];
-        // Important also marks ordinary weapons and recipes. Tradable
-        // commission materials stay personal, unlike unique trial items.
-        matches!(self.origin, LootOrigin::TrialDelivery)
-            || matches!(entry.category.as_str(), "key" | "note")
-            || entry.category == "spec" && entry.sell == 0.
-    }
-}
-
 /// A recovered item follows the normal acquisition path. Only the player
 /// receives the notification. A remote room index never enters local events.
 #[derive(bevy::ecs::system::SystemParam)]
@@ -1119,6 +1054,7 @@ pub(super) struct Receipts<'w> {
 #[derive(QueryData)]
 #[query_data(mutable)]
 pub(super) struct Recipient {
+    entity: Entity,
     pub id: &'static PlayerId,
     pub actor: &'static Player,
     pub senses: &'static crate::creature::Senses,
@@ -1128,7 +1064,12 @@ pub(super) struct Recipient {
     controls: &'static Controls,
 }
 
-pub(super) type Recipients<'w, 's> = Query<'w, 's, Recipient>;
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct Recipients<'w, 's> {
+    pub(super) here: Query<'w, 's, Recipient>,
+    #[cfg(feature = "coop")]
+    rooms: Option<ResMut<'w, journey::active::Rooms>>,
+}
 
 impl RecipientItem<'_, '_> {
     fn accepts(
@@ -1158,86 +1099,77 @@ impl RecipientItem<'_, '_> {
 /// land participate, excluding other camps and spectators.
 pub(super) type Participant<'a> = (Option<RoomKey>, RecipientReadOnlyItem<'a, 'static>);
 
-pub(super) fn participants<'a>(
-    players: &'a Recipients,
-    #[cfg(feature = "coop")] rooms: Option<&'a journey::active::Rooms>,
-) -> impl Iterator<Item = Participant<'a>> {
-    let local = players
-        .iter()
-        .map(|p| (None, RecipientReadOnly::release_state(p)));
-    #[cfg(feature = "coop")]
-    let remote = rooms
-        .into_iter()
-        .flat_map(|r| &r.live)
-        .flat_map(|(&key, world)| {
-            let seats = &world.resource::<coop::Session>().seats;
-            seats.iter().flatten().map(move |&id| {
-                let player = world.entity(id).components::<RecipientReadOnly>();
-                (Some(key), player)
-            })
-        });
-    #[cfg(feature = "coop")]
-    let local = local.chain(remote);
-    local
-}
-
-#[cfg(feature = "coop")]
-pub(super) enum Pit<'a, 'r> {
-    Here(&'r Room, Vec2),
-    Away(Option<&'a mut journey::active::Rooms>),
-}
-
-/// A pit pays out once. In a scheduled room no player is physically nearby.
-pub(super) fn recover_at<'a>(
-    players: &'a mut Recipients,
-    #[cfg(feature = "coop")] site: Pit<'a, '_>,
-    #[cfg(feature = "coop")] requested: impl Fn(PlayerId) -> bool,
-    (rolls, data, catalog): (&'a mut LootRolls, &'a PipData, &'a Catalog),
-) -> (Collector<'a>, (&'a mut Inventory, &'a mut Focus)) {
-    #[cfg(not(feature = "coop"))]
-    let player = Recipient::release_state(players.single_mut().expect("one local player"));
-    #[cfg(feature = "coop")]
-    let player = {
-        let (location, rooms) = match site {
-            Pit::Here(room, point) => (Some((room, point)), None),
-            Pit::Away(rooms) => (None, rooms),
-        };
-        let (key, owner) = participants(players, rooms.as_deref())
-            .min_by_key(|(_, p)| {
-                let distance = location.map_or(0., |(room, point)| {
-                    p.actor.center(room).distance_squared(point)
-                });
-                (
-                    p.stats.health <= 0.,
-                    !requested(*p.id),
-                    bevy::math::FloatOrd(distance),
-                    *p.id,
-                )
-            })
-            .map(|(key, p)| (key, *p.id))
-            .expect("a running land has a player");
-        if let Some(key) = key {
-            let world = rooms.unwrap().live.get_mut(&key).unwrap();
-            let id = world.resource::<coop::Session>().seats[owner.0 as usize].unwrap();
-            world
-                .entity_mut(id)
-                .into_components_mut::<Recipient>()
-                .unwrap()
-        } else {
-            Recipient::release_state(players.iter_mut().find(|p| *p.id == owner).unwrap())
+impl Recipients<'_, '_> {
+    // None always denotes the current room. Only an occupied neighbour
+    // can receive events or entities directly in another simulation.
+    pub(super) fn remote(&mut self, _at: Option<RoomKey>) -> Option<&mut World> {
+        #[cfg(feature = "coop")]
+        if let Some(at) = _at {
+            return Some(self.rooms.as_mut().unwrap().live.get_mut(&at).unwrap());
         }
-    };
-    (
-        Collector {
-            owner: *player.id,
-            rolls,
-            data,
-            catalog,
-            stats: player.stats,
-            feet: player.actor.feet,
-        },
-        (player.bag.into_inner(), player.focus.into_inner()),
-    )
+        None
+    }
+
+    fn local(&self) -> impl Iterator<Item = Participant<'_>> {
+        self.here
+            .iter()
+            .map(|p| (None, RecipientReadOnly::release_state(p)))
+    }
+
+    pub(super) fn participants(&self) -> impl Iterator<Item = Participant<'_>> {
+        let players = self.local();
+        #[cfg(feature = "coop")]
+        let players = players.chain(self.rooms.as_deref().into_iter().flat_map(party::occupants));
+        players
+    }
+
+    pub(super) fn participant(&self, owner: PlayerId) -> Participant<'_> {
+        self.participants()
+            .min_by_key(|(_, p)| (*p.id != owner, *p.id))
+            .expect("a running land has a player")
+    }
+
+    /// A visible pit delivers locally. An unattended pit can reach the
+    /// original carrier anywhere on this map, never in a different camp.
+    pub(super) fn recover_at<'a>(
+        &'a mut self,
+        location: Option<(&Room, Vec2)>,
+        requested: impl Fn(PlayerId) -> bool,
+        (rolls, data, catalog): (&'a mut LootRolls, &'a PipData, &'a Catalog),
+    ) -> (Collector<'a>, (&'a mut Inventory, &'a mut Focus)) {
+        let priority = |p: &RecipientReadOnlyItem| (!p.stats.active(), !requested(*p.id));
+        let (key, entity) = match location {
+            Some((room, point)) => self.local().min_by_key(|(_, p)| {
+                let distance = p.actor.center(room).distance_squared(point);
+                (priority(p), bevy::math::FloatOrd(distance), *p.id)
+            }),
+            None => self
+                .participants()
+                .min_by_key(|(_, p)| (priority(p), *p.id)),
+        }
+        .map(|(key, p)| (key, p.entity))
+        .expect("a running land has a player");
+        let player = match key {
+            Some(_) => self
+                .remote(key)
+                .unwrap()
+                .entity_mut(entity)
+                .into_components_mut::<Recipient>()
+                .unwrap(),
+            None => Recipient::release_state(self.here.get_mut(entity).unwrap()),
+        };
+        (
+            Collector {
+                owner: *player.id,
+                rolls,
+                data,
+                catalog,
+                stats: player.stats,
+                feet: player.actor.feet,
+            },
+            (player.bag.into_inner(), player.focus.into_inner()),
+        )
+    }
 }
 
 /// One recipient and one random stream for a batch of drops. Borrow the
@@ -1312,25 +1244,24 @@ impl Receipts<'_> {
             let mut contents = Vec::new();
             let mut ambush = None;
             if source.has_loot() {
-                collector
-                    .rolls
-                    .search(
-                        (index, source.center.into()),
-                        scale,
-                        limits,
-                        collector.data,
-                        collector.stats,
-                        Destination::Previous(&mut contents, &mut ambush),
-                    )
-                    .empty(
-                        room,
-                        Opener {
-                            stats: collector.stats,
-                            bag,
-                            catalog: collector.catalog,
-                        },
-                        false,
-                    );
+                Search::new(
+                    &mut collector.rolls.rng(),
+                    (index, source.center.into()),
+                    scale,
+                    limits,
+                    collector.data,
+                    collector.stats,
+                    Destination::Previous(&mut contents, &mut ambush),
+                )
+                .empty(
+                    room,
+                    Opener {
+                        stats: collector.stats,
+                        bag,
+                        catalog: collector.catalog,
+                    },
+                    false,
+                );
             }
             let source = &mut room.objects[index];
             source.opened = true;
@@ -1362,30 +1293,27 @@ impl Receipts<'_> {
         id: Id,
         reveal_hidden: bool,
     ) -> bool {
-        #[cfg(feature = "coop")]
-        let forwarded = if collector.owner != PlayerId::HOST
-            && let Some(host) = &mut self.host
-            && drop.belongs_to_host(collector.data)
-        {
-            host.write(HostPickup(id, drop.count));
-            true
-        } else {
-            false
-        };
-        #[cfg(not(feature = "coop"))]
-        let forwarded = false;
-        if !forwarded {
-            let now = self
-                .time
-                .as_deref()
-                .map_or(std::time::Duration::ZERO, |time| time.elapsed());
-            match collector.credit(drop, id, bag, now, focus, reveal_hidden) {
-                Ok(pickup) => self.taken.write(pickup),
-                Err(reason) => {
-                    eprintln!("Could not pick up {}: {reason:?}", drop.art_name());
-                    return false;
-                }
-            };
+        match collector.owner {
+            #[cfg(feature = "coop")]
+            owner
+                if let Some(host) = &mut self.host
+                    && let Some(pickup) = drop.host_pickup(owner, id, collector.data) =>
+            {
+                host.write(pickup);
+            }
+            _ => {
+                let now = self
+                    .time
+                    .as_deref()
+                    .map_or(std::time::Duration::ZERO, |time| time.elapsed());
+                match collector.credit(drop, id, bag, now, focus, reveal_hidden) {
+                    Ok(pickup) => self.taken.write(pickup),
+                    Err(reason) => {
+                        eprintln!("Could not pick up {}: {reason:?}", drop.art_name());
+                        return false;
+                    }
+                };
+            }
         }
         // Ownership can predate the pickup (e.g. equipment grants). The
         // land's take script records its own first successful acquisition.
@@ -1399,6 +1327,7 @@ impl Receipts<'_> {
         true
     }
 }
+
 pub(super) fn collect(
     mut commands: Commands,
     (room, journey): (Res<Room>, Res<Journey>),
@@ -1406,7 +1335,7 @@ pub(super) fn collect(
     mut drops: Query<(Entity, &mut Drop)>,
     catalog: Res<Catalog>,
     time: Res<Time<Fixed>>,
-    mut players: Recipients,
+    mut players: Query<Recipient>,
 ) {
     let dt = time.delta_secs();
     for mut p in &mut players {
@@ -1415,7 +1344,11 @@ pub(super) fn collect(
             && let Some((id, count)) = p.stats.lose_supplies(5., &mut p.bag)
         {
             let spec = LootSpec::item(&data, &data.entry(catalog.get(id)).id, count);
-            commands.spawn(Drop::discarded(spec, p.actor.center(&room), &mut rolls.0));
+            commands.spawn(Drop::discarded(
+                spec,
+                p.actor.center(&room),
+                &mut rolls.rng(),
+            ));
             let line = p.focus.notify("info/itemLose");
             line.item = Some(id);
             line.value = Some(count);
@@ -1425,7 +1358,7 @@ pub(super) fn collect(
         return;
     }
     let sweep = journey.sweeping_prizes(&room);
-    let settling = journey.travel.is_some() && room.cleared_trial();
+    let settling = journey.land.travel.is_some() && room.cleared_trial();
     // Sample reach once per participant; keep each updated load alongside
     // the live bag so later drops in this step include any supplied ammo.
     let mut party = players
@@ -1444,13 +1377,13 @@ pub(super) fn collect(
         // Resolve before moving or consuming the item. ECS iteration order must
         // never decide between two eligible players, even during attraction.
         let holder = party.iter().find_map(|(p, ..)| {
-            (p.stats.health > 0. && p.focus.carried == Some(entity)).then_some(*p.id)
+            (p.stats.active() && p.focus.carried == Some(entity)).then_some(*p.id)
         });
         let winner = party
             .iter_mut()
             .filter_map(|(p, torso, mass)| {
                 let owner = *p.id;
-                if p.stats.health <= 0. || holder.is_some_and(|id| id != owner) {
+                if !p.stats.active() || holder.is_some_and(|id| id != owner) {
                     return None;
                 }
                 let manual = drop.requested(owner);
@@ -1463,8 +1396,8 @@ pub(super) fn collect(
                 )?;
                 // Defer one-time scripts until the destination story clock exists.
                 if settling && drop.prize
-                    || (journey.travel.is_some() || p.stats.emergency())
-                        && journey.region.on_take.contains_key(&drop.id)
+                    || (journey.land.travel.is_some() || p.stats.emergency())
+                        && journey.land.region.on_take.contains_key(&drop.id)
                 {
                     return None;
                 }

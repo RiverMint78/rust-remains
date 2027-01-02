@@ -578,6 +578,7 @@ fn a_wild_phoenix_flees_from_a_small_hit_without_triggering_its_perch_or_rewardi
     let mut loaded = Journey::default();
     loaded
         .campaign
+        .write()
         .triggers
         .insert(format!("perch/{}/0", room.name));
     summon::wild::place(
@@ -596,7 +597,7 @@ fn a_wild_phoenix_flees_from_a_small_hit_without_triggering_its_perch_or_rewardi
             .next()
             .is_none()
     );
-    loaded.campaign.triggers.clear();
+    loaded.campaign.write().triggers.clear();
     summon::wild::place(
         &mut world.commands(),
         &room,
@@ -716,7 +717,8 @@ fn environment_and_afflictions_both_award_enemy_xp_without_the_owner_present() {
     let xp = obj.defeat_xp();
     let other = spawn_target(&mut world, obj, pos, 1.);
     Periodic::Environment.damage(&mut world.commands(), target, pos, 2., 100);
-    Periodic::Affliction(Some(PlayerId::HOST)).damage(&mut world.commands(), other, pos, 2., 13);
+    let absent = PlayerId(2);
+    Periodic::Affliction(Some(absent)).damage(&mut world.commands(), other, pos, 2., 13);
     resolve_hits(&mut world, &mut step);
     let rewards = world.resource::<Messages<Experience>>();
     assert_eq!(rewards.len(), 2);
@@ -724,6 +726,13 @@ fn environment_and_afflictions_both_award_enemy_xp_without_the_owner_present() {
         rewards
             .iter_current_update_messages()
             .all(|r| r.amount == xp)
+    );
+    // Shared XP does not transfer the absent shooter's scripted reward to a bystander.
+    assert!(
+        world
+            .resource::<Messages<Trigger>>()
+            .iter_current_update_messages()
+            .any(|trigger| matches!(trigger, Trigger::Destroy(1, owner) if *owner == absent))
     );
 }
 
@@ -1118,8 +1127,8 @@ fn rival_stings_use_the_targets_resistances_and_keep_their_source() {
     let robot = Some((&units.entries["roller"].stats, 0));
     let mut room = crate::creature::tests::arena();
     room.region = "random_canter".to_owned();
-    assert!(pink.for_unit(&room, data).affliction.is_none());
-    assert!(cut.for_unit(&room, data).affliction.is_some());
+    assert!(pink.for_unit(&room, data, 2).unwrap().affliction.is_none());
+    assert!(cut.for_unit(&room, data, 2).unwrap().affliction.is_some());
     for effect in [pink, cut] {
         assert_eq!(effect.apply_status(&mut immune, robot, data, false), None);
     }
@@ -1208,9 +1217,10 @@ fn severed_turret_takes_fire_without_regaining_hostility() {
     obj.enabled = true;
     obj.actor.as_mut().unwrap().ai = "ally".into();
     obj.power_down_turret();
-    assert!(!crate::play::ranged::IncomingShot::targetable(&obj));
+    let hp = Health(100.);
+    assert!(!obj.intercepts_round(0, &[], false, Some(&hp)));
     obj.detach_turret();
-    assert!(crate::play::ranged::IncomingShot::targetable(&obj));
+    assert!(obj.intercepts_round(0, &[], false, Some(&hp)));
     assert!(crate::creature::Group::of(&obj).is_none());
     let (mut world, mut step, entity, at) = turret_target(obj);
     support_hit(&mut world.commands(), entity, at, 50., 2);

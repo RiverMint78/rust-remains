@@ -77,7 +77,7 @@ impl Sensor {
             }
             players
                 .filter(|(_, actor, stats)| {
-                    stats.health > 0.
+                    stats.active()
                         && scan.contains(room, actor.feet)
                         && scan.trips(PLAYER, stats.trap_tier(), stats.bonuses.vulnerability(8))
                 })

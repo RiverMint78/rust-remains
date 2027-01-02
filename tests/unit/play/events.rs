@@ -40,10 +40,13 @@ fn hidden_checkpoint_keeps_spawn_contact_without_manual_reactivation() {
         .find(|o| o.main && o.visible_checkpoint())
         .unwrap();
     let mut journey = Journey::default();
-    journey.scene.at = journey.region.start;
+    journey.scene.at = journey.land.region.start;
     assert!(main.checkpoint_destination(&journey).is_none() && !main.offers_action(&journey));
-    journey.campaign.expedition = Some("random_plant".into());
-    assert_eq!(main.checkpoint_destination(&journey), Some("random_plant"));
+    journey.campaign.write().expedition = Some("random_plant".into());
+    assert_eq!(
+        main.checkpoint_destination(&journey).as_deref(),
+        Some("random_plant")
+    );
     assert!(main.offers_action(&journey));
 }
 
@@ -53,6 +56,7 @@ fn village_terminal_registers_the_return_room_without_replaying_activation_rewar
     let region = || crate::content::test_land("covert");
     let (mut journey, mut room) = Journey::enter(region(), None).unwrap();
     let (&key, _) = journey
+        .land
         .region
         .rooms
         .iter()
@@ -68,7 +72,10 @@ fn village_terminal_registers_the_return_room_without_replaying_activation_rewar
     assert!(terminal.offers_action(&journey) && terminal.checkpoint_is_old(&journey));
     Checkpoint::remember(terminal, &mut journey, None);
     assert!(!terminal.checkpoint_is_old(&journey));
-    assert_eq!(journey.checkpoint, Some((key, terminal.checkpoint_feet())));
+    assert_eq!(
+        journey.land.checkpoint,
+        Some((key, terminal.checkpoint_feet()))
+    );
     #[cfg(feature = "client")]
     {
         let save = journey::JourneySave::snapshot_on_entry(
@@ -81,7 +88,7 @@ fn village_terminal_registers_the_return_room_without_replaying_activation_rewar
         let (catalog, data) = crate::content::inventory_tables();
         let (again, _, _, _) = save.restore(region(), catalog, data).unwrap();
         assert_eq!(again.scene.at, key);
-        assert_eq!(again.checkpoint, journey.checkpoint);
+        assert_eq!(again.land.checkpoint, journey.land.checkpoint);
     }
 }
 
@@ -111,6 +118,7 @@ fn a_queued_conversation_can_only_offer_its_reward_once() {
     let owner = room.objects[npc("steel")].code.clone();
     journey
         .campaign
+        .write()
         .triggers
         .extend(["dial_vendor_sr_hi".into(), "encl_armor".into()]);
     let mut app = story_app(room);
@@ -331,6 +339,13 @@ fn lift_portal_resets_weapon_endpoints_without_stopping_the_player() {
             .drain()
             .any(|t| matches!(t, Trigger::ExitArea(i, PlayerId(1)) if i == index))
     );
+
+    // A guest still moves through a scripted portal without starting its story.
+    world.resource_mut::<Room>().objects[index].script = "host_only".into();
+    world.get_mut::<Player>(guest).unwrap().feet = start;
+    step.run(&mut world);
+    assert_eq!(world.get::<Player>(guest).unwrap().feet, exit);
+    assert!(!world.resource::<Room>().objects[index].opened);
 }
 
 #[test]
@@ -421,7 +436,7 @@ fn scripted_unlock_and_checkpoint_rewards_belong_to_the_active_room() {
     let local = world.spawn(Prop(0)).id();
     let other = [1, 0, 0];
     let mut journey = world.resource_mut::<Journey>();
-    journey.region.rooms.insert(other, away);
+    journey.land.region.rooms.insert(other, away);
     for event in [
         StoryCommand::Unlock("shared".into()),
         StoryCommand::SetActive("here".into(), true),
@@ -440,6 +455,6 @@ fn scripted_unlock_and_checkpoint_rewards_belong_to_the_active_room() {
     assert_eq!(unlocks, [local]);
     assert!(world.resource::<Room>().objects[0].opened);
     assert_eq!(world.resource::<Messages<Experience>>().len(), 1);
-    let point = &world.resource::<Journey>().region.rooms[&other].objects[0];
+    let point = &world.resource::<Journey>().land.region.rooms[&other].objects[0];
     assert!(point.enabled && point.lock.level == 0 && !point.opened);
 }

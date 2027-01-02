@@ -2,7 +2,7 @@
 use super::*;
 use crate::{client::UiFont, room::REFERENCE_HZ};
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub(crate) struct Selector {
     rows: Vec<Id>,
     index: usize,
@@ -24,7 +24,7 @@ impl Selector {
         !self.rows.is_empty() && self.ammo_for.is_some()
     }
 
-    pub(super) fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         if !self.rows.is_empty() {
             self.rows.clear();
             self.dirty = true;
@@ -217,7 +217,7 @@ pub(super) fn draw(
     font: Res<UiFont>,
     server: Res<crate::vector::Artwork>,
 ) {
-    let Some((bag, mut selector)) = selected(actor, menu.actor) else {
+    let Some((bag, mut selector)) = menu.actor(actor) else {
         return;
     };
     if !selector.dirty {

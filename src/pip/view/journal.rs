@@ -9,7 +9,8 @@ const DARK: Color = Color::srgb_u8(0, 126, 75);
 // An unaccepted job has a description, but its objectives are still private.
 pub(super) fn quest_body(c: &Content, bag: &Inventory, quest: &Quest) -> Runs {
     let mut text = rich(c, &quest.info_key());
-    if !quest.active(&c.journey) {
+    let campaign = c.journey.campaign.read();
+    if !quest.active(&campaign) {
         return text;
     }
     if let Some(vendor) = &quest.vendor {
@@ -18,9 +19,9 @@ pub(super) fn quest_body(c: &Content, bag: &Inventory, quest: &Quest) -> Runs {
             text.push((format!("\n\n{employer}"), MINT));
         }
     }
-    let stages = quest.stages.iter().filter(|s| s.visible(&c.journey));
+    let stages = quest.stages.iter().filter(|s| s.visible(&campaign));
     for (i, stage) in stages.enumerate() {
-        let status = stage.status(&c.journey, &c.catalog, bag);
+        let status = stage.status(&campaign, &c.catalog, bag);
         let (color, highlight) = if status.done {
             (DARK, YELLOW.with_alpha(0.5))
         } else {
@@ -236,19 +237,20 @@ impl Canvas<'_, '_, '_, '_> {
                 let id = &land.id;
                 let text = rich(c, &format!("info_map/{id}"));
                 let mut spans = Vec::new();
-                let passed = c.journey.land_cleared(id);
+                let campaign = c.journey.campaign.read();
+                let passed = campaign.land_cleared(id);
                 if !visited {
                     spans.push((format!("\n\n{}", c.pip("ls1")), Color::srgb_u8(0, 255, 255)));
                 } else if passed || land.base {
                     let key = if passed { "ls2" } else { "ls4" };
                     spans.push((format!("\n\n{}", c.pip(key)), Color::srgb_u8(255, 153, 0)));
                 } else if land.floors
-                    && let Some(stage) = c.journey.unlocked_stage(id)
+                    && let Some(stage) = campaign.unlocked_stage(id)
                 {
                     let floor = u32::from(stage) + 1;
                     spans.push((format!("\n\n{}: {floor}", c.pip("ls3")), YELLOW));
                 }
-                if let Some((done, total)) = c.atlas.trial_progress(id, &c.journey) {
+                if let Some((done, total)) = c.atlas.trial_progress(id, &campaign.triggers) {
                     spans.push((format!("\n{}: {done}/{total}", c.pip("kolProb")), YELLOW));
                 }
                 if land.recommended > 0 {

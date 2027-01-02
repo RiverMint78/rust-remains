@@ -106,6 +106,16 @@ pub(super) struct View {
     dirty: bool,
 }
 
+// A new camera can revisit a damaged wall. Only persistent decal data is
+// reusable across views. Sprite entities belong to the retired camera.
+#[cfg(feature = "coop")]
+pub(crate) fn carry_marks(previous: &mut World, next: &mut World) {
+    let mut old = previous.resource_mut::<View>();
+    let mut view = next.resource_mut::<View>();
+    view.marks = std::mem::take(&mut old.marks);
+    view.cache = std::mem::take(&mut old.cache);
+}
+
 pub(super) fn load(server: Res<crate::vector::Artwork>, mut view: ResMut<View>) {
     view.masks = server.pixels("room/breakage");
     view.chips = server.load("room/debris");

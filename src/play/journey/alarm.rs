@@ -34,7 +34,7 @@ impl Journey {
         let source = if target == self.scene.at {
             active
         } else {
-            &self.region.rooms[&target]
+            &self.land.region.rooms[&target]
         };
         if source.player_only_exits() || source.trial.is_some() || source.open_sky {
             return;
@@ -47,7 +47,7 @@ impl Journey {
             if self.occupied(from) {
                 continue;
             }
-            let Some(room) = self.region.rooms.get(&from) else {
+            let Some(room) = self.land.region.rooms.get(&from) else {
                 continue;
             };
             if room.base
@@ -60,7 +60,7 @@ impl Journey {
             }
             // An empty or sealed room need not consume a simulation slot.
             let mut routes = Vec::new();
-            let resting = self.rooms.get(&from);
+            let resting = self.land.rooms.get(&from);
             for (index, obj) in room.objects.iter().enumerate() {
                 if obj.kind != Kind::Creature
                     || !obj.spawns_entity()
@@ -68,7 +68,8 @@ impl Journey {
                     || !obj.combat_target()
                     || obj.actor.as_ref().is_some_and(|actor| actor.unres)
                     || !Group::of(obj).is_some_and(|g| g.rival(Group::Player))
-                    || !obj.condition.is_empty() && !self.campaign.triggers.contains(&obj.condition)
+                    || !obj.condition.is_empty()
+                        && !self.campaign.read().triggers.contains(&obj.condition)
                     || data.entries.get(&obj.id).is_none_or(|s| s.stats.fixed)
                 {
                     continue;
@@ -88,7 +89,7 @@ impl Journey {
             if routes.is_empty() {
                 continue;
             }
-            let (room, cache) = self.wake_room(from);
+            let (room, cache) = self.land.wake_room(from);
             for (index, route) in routes {
                 let obj = &room.objects[index];
                 let unit = cache
@@ -115,7 +116,7 @@ impl Journey {
         size: Vec2,
         origin: Vec2,
     ) -> Option<Vec2> {
-        let room = &self.region.rooms[&from];
+        let room = &self.land.region.rooms[&from];
         let dims = ivec2(room.columns, room.rows);
         let along = usize::from(dir.x != 0);
         let normal = 1 - along;
@@ -189,8 +190,8 @@ fn a_siren_moves_a_real_neighbour_through_a_door_without_granting_sight() {
     let from = [-1, 0, 0];
     let mut journey = Journey::default();
     journey.scene.at = [0; 3];
-    journey.region.rooms.insert(from, left);
-    journey.region.rooms.insert([1, 0, 0], protected);
+    journey.land.region.rooms.insert(from, left);
+    journey.land.region.rooms.insert([1, 0, 0], protected);
     world.insert_resource(here);
     world.insert_resource(journey);
     world.init_resource::<Messages<ItemTaken>>();
@@ -209,13 +210,18 @@ fn a_siren_moves_a_real_neighbour_through_a_door_without_granting_sight() {
     schedule.add_systems((traps::resolve, offscreen::step.run_if(offscreen::active)).chain());
     schedule.run(&mut world);
     let j = world.resource::<Journey>();
-    assert!(j.scene.alert.active() && !j.rooms.contains_key(&[1, 0, 0]));
+    assert!(j.scene.alert.active() && !j.land.rooms.contains_key(&[1, 0, 0]));
     assert_eq!(world.resource::<Room>().objects.len(), 1);
     // A siren gives a direction, not a confirmed target or a way past a lock.
-    assert!(j.rooms[&from].creatures[&0].brain.following().is_none());
-    assert!(!j.region.rooms[&from].objects[1].broken);
+    assert!(
+        j.land.rooms[&from].creatures[&0]
+            .brain
+            .following()
+            .is_none()
+    );
+    assert!(!j.land.region.rooms[&from].objects[1].broken);
     world.resource_scope(|world, mut journey: Mut<Journey>| {
-        let room = journey.region.rooms.get_mut(&from).unwrap();
+        let room = journey.land.region.rooms.get_mut(&from).unwrap();
         room.objects[1].lock.level = 0;
         room.set_door(1, true);
         journey.rally_neighbours(
@@ -228,7 +234,7 @@ fn a_siren_moves_a_real_neighbour_through_a_door_without_granting_sight() {
         );
     });
     assert!(
-        world.resource::<Journey>().rooms[&from].creatures[&0]
+        world.resource::<Journey>().land.rooms[&from].creatures[&0]
             .brain
             .following()
             .is_some()
@@ -240,8 +246,8 @@ fn a_siren_moves_a_real_neighbour_through_a_door_without_granting_sight() {
         }
     }
     let j = world.resource::<Journey>();
-    assert!(!j.region.rooms[&from].objects[1].broken);
-    assert!(j.rooms[&from].creatures.is_empty());
+    assert!(!j.land.region.rooms[&from].objects[1].broken);
+    assert!(j.land.rooms[&from].creatures.is_empty());
     assert_eq!(world.resource::<Room>().objects.len(), 2);
     assert_eq!(j.original_room(1), Some(from));
     assert!(!j.discovered("") && !j.in_battle());

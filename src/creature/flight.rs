@@ -44,7 +44,7 @@ impl Residue {
     }
 }
 
-#[derive(Component)]
+#[derive(Component, Clone)]
 #[cfg_attr(feature = "client", require(crate::play::Transient))]
 pub(crate) struct Droplet {
     pub(super) source: Option<Offender>,
@@ -329,7 +329,7 @@ fn sticky_crosses_on_the_first_physics_step_and_adheres_in_the_next_room() {
     east.tiles[2 * 8 + 1].solid = true;
     let mut journey = crate::play::Journey::default();
     let mut key = journey.scene.at;
-    journey.region.rooms.insert([1, 0, 0], east);
+    journey.land.region.rooms.insert([1, 0, 0], east);
     let start = vec2(7.95, 2.5);
     let mut path = crate::play::toss::Path::sticky(start, start + Vec2::X * 8., 32., 1., 6, 0.);
     let dt = 1. / crate::SIMULATION_HZ as f32;

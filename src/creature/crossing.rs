@@ -46,8 +46,14 @@ pub(super) struct Origin {
 pub(crate) struct Pursuit {
     pub to: RoomKey,
     pub exit: Vec2,
-    // In destination coordinates. Hearing a siren never confirms the player.
-    siren: Option<Vec2>,
+}
+
+// A local scan can choose a different candidate every tick without
+// actually seeing them. Keep the original lead until a real contact.
+#[derive(Clone, Copy)]
+enum Lead {
+    Player(PlayerId),
+    Siren(Vec2), // In destination coordinates.
 }
 
 impl Pursuit {
@@ -69,15 +75,7 @@ impl Pursuit {
     }
 
     pub(crate) fn through(to: RoomKey, exit: Vec2) -> Self {
-        Self {
-            to,
-            exit,
-            siren: None,
-        }
-    }
-
-    pub(crate) fn follows_player(self) -> bool {
-        self.siren.is_none()
+        Self { to, exit }
     }
 }
 
@@ -85,7 +83,7 @@ impl Pursuit {
 pub(super) struct Inactive {
     phase: f32,
     saw_player: bool,
-    pursuit: Option<Pursuit>,
+    pursuit: Option<(Pursuit, Lead)>,
     route: Option<navigation::Route>,
     inward: [i8; 2],
     pub(super) closing: bool,
@@ -201,7 +199,7 @@ impl CreatureItem<'_, '_> {
                 attempt.commit(&mut self.brain);
                 let from = interact.journey.scene.at;
                 if self.remains.is_none() && self.brain.shove != Vec2::ZERO {
-                    let next = &interact.journey.region.rooms[&to];
+                    let next = &interact.journey.land.region.rooms[&to];
                     self.brain
                         .remember_knockback_exit(obj, from, to, next, center);
                 }
@@ -304,13 +302,13 @@ impl Brain {
         }
         let spotted = self.remembers_player();
         self.inactive.saw_player = false;
-        if !spotted && self.investigating() {
+        if !spotted && self.following().is_some() {
             return;
         }
-        self.inactive.pursuit = trail.filter(|_| {
-            // advance_route waits for recoil to settle without losing the trail.
-            spotted && self.can_pursue(obj) && self.thrown == 0
-        });
+        // advance_route waits for recoil to settle without losing the trail.
+        self.inactive.pursuit = trail
+            .filter(|_| spotted && self.can_pursue(obj) && self.thrown == 0)
+            .map(|path| (path, Lead::Player(self.quarry)));
         self.tracking = false;
         if spotted && self.inactive.pursuit.is_none() {
             // A teleport leaves no direction of travel.
@@ -323,10 +321,7 @@ impl Brain {
         // different room triggers another alarm before the pursuer arrives.
         if self.can_pursue(obj) && self.pursuing_player().is_none() {
             self.wake_roost(trail.exit);
-            self.inactive.pursuit = Some(Pursuit {
-                siren: Some(point),
-                ..trail
-            });
+            self.inactive.pursuit = Some((trail, Lead::Siren(point)));
         }
     }
 
@@ -347,15 +342,18 @@ impl Brain {
     }
 
     pub(crate) fn following(&self) -> Option<Pursuit> {
-        self.inactive.pursuit
+        self.inactive.pursuit.map(|(path, _)| path)
     }
 
     pub(crate) fn pursuing_player(&self) -> Option<PlayerId> {
-        self.following()?.follows_player().then_some(self.quarry)
+        match self.inactive.pursuit?.1 {
+            Lead::Player(id) => Some(id),
+            Lead::Siren(_) => None,
+        }
     }
 
     pub(crate) fn investigating(&self) -> bool {
-        self.following().is_some_and(|p| p.siren.is_some())
+        matches!(self.inactive.pursuit, Some((_, Lead::Siren(_))))
     }
 
     fn pursuit_direction(&self, at: RoomKey) -> IVec2 {
@@ -383,19 +381,24 @@ impl Brain {
         self.release_local_lift();
     }
 
-    pub(crate) fn player_vanished(&mut self, id: PlayerId) {
+    pub(crate) fn player_left(&mut self, id: PlayerId, exit: Option<(&Object, Pursuit)>) {
         // The first hit can come from someone other than the current target.
         if matches!(self.retaliation, Some((Offender::Player(owner), _)) if owner == id) {
             self.retaliation = None;
         }
-        if self.quarry != id {
-            return;
-        }
         // A previous crossing can leave a confirmed trail in another room.
         // A siren or gunshot still has its own location to investigate.
-        if self.pursuing_player().is_some() {
+        if self.pursuing_player() == Some(id) {
             self.rest_pursuit();
-        } else if self.remembers_player() {
+        } else if self.quarry == id && self.remembers_player() {
+            if let Some((obj, trail)) = exit {
+                self.follow_exit(obj, Some(trail));
+                if self.pursuing_player().is_none() {
+                    return;
+                }
+            }
+            // Other players may keep this room active. Do not attribute
+            // the departing player's detection to the next local candidate.
             self.lose_departed_player();
         }
     }
@@ -434,8 +437,9 @@ impl Brain {
         let trail = std::mem::take(&mut self.inactive).pursuit;
         // Reaching a pursuit destination consumes its trail. A knockback
         // instead leaves a trail pointing back through the arrival opening.
-        self.inactive.pursuit = trail.filter(|p| p.to != at && p.follows_player());
-        let trail = trail.filter(|p| p.to == at);
+        self.inactive.pursuit =
+            trail.filter(|(path, lead)| path.to != at && matches!(lead, Lead::Player(_)));
+        let lead = trail.and_then(|(path, lead)| (path.to == at).then_some(lead));
         self.clear_rival();
         self.ailments.pending_acid = None;
         self.hostility.leave_room();
@@ -444,17 +448,22 @@ impl Brain {
         }
         self.origin = (home != at).then_some(Origin {
             home,
-            pursuer: trail.is_some(),
+            pursuer: lead.is_some(),
         });
         // Search the arrival room, but require fresh contact before following another exit.
-        let searching = trail.is_some_and(Pursuit::follows_player);
+        let searching = if let Some(Lead::Player(id)) = lead {
+            self.quarry = id;
+            true
+        } else {
+            false
+        };
         self.memory = if searching { MEMORY } else { 0 };
         self.decision = 0;
         self.tracking = false;
         self.mode = if searching { Mode::Search } else { Mode::Idle };
         self.target = self.previous;
         self.through = false;
-        if let Some(point) = trail.and_then(|p| p.siren) {
+        if let Some(Lead::Siren(point)) = lead {
             self.alert(point);
             self.facing = if point.x < self.previous.x { -1. } else { 1. };
         }
@@ -906,7 +915,10 @@ mod tests {
             facing: 1.,
             ..default()
         };
-        brain.inactive.pursuit = Some(Pursuit::through([0, -1, 0], vec2(3.5, 5.)));
+        brain.inactive.pursuit = Some((
+            Pursuit::through([0, -1, 0], vec2(3.5, 5.)),
+            Lead::Player(PlayerId::HOST),
+        ));
         for _ in 0..crate::SIMULATION_HZ * 5 {
             assert!(brain.needs_offscreen_step(false));
             let step = brain.step_resident(
@@ -1241,7 +1253,10 @@ mod tests {
             );
             assert_eq!(walker.facing, expected);
         }
-        walker.inactive.pursuit = Some(Pursuit::through([1, 0, 0], vec2(8., 1.5)));
+        walker.inactive.pursuit = Some((
+            Pursuit::through([1, 0, 0], vec2(8., 1.5)),
+            Lead::Player(PlayerId::HOST),
+        ));
         walker.steer_inside(&body, stats, dt);
         assert_eq!(walker.facing, 1.);
         walker.stop_following();
@@ -1365,11 +1380,10 @@ fn only_confirmed_breachers_attack_closed_doors() {
         ..default()
     };
     assert!(!brain.breach_target());
-    let mut pursuit = Pursuit::through([1, 0, 0], Vec2::X);
-    pursuit.siren = Some(Vec2::Y);
-    brain.inactive.pursuit = Some(pursuit);
+    let pursuit = Pursuit::through([1, 0, 0], Vec2::X);
+    brain.inactive.pursuit = Some((pursuit, Lead::Siren(Vec2::Y)));
     assert!(!brain.breach_target());
-    brain.inactive.pursuit.as_mut().unwrap().siren = None;
+    brain.inactive.pursuit = Some((pursuit, Lead::Player(PlayerId::HOST)));
     assert!(brain.breach_target());
 
     brain.inactive.pursuit = None;

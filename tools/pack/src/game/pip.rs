@@ -229,7 +229,7 @@ fn loot_pools(
     sizes: &super::PickupSizes,
     sounds: &Path,
     catalog: &Catalog,
-    pip: &mut PipData,
+    pip: &mut PipTable,
 ) -> Result<()> {
     for (land, difficulty, biome) in read::<(String, f32, u8)>(&data.join("pool_settings.csv"))? {
         pip.loot_pools.insert(
@@ -335,7 +335,7 @@ fn loot_pools(
     Ok(())
 }
 
-fn recipes(data: &Path, catalog: &Catalog, pip: &PipData) -> Result<Vec<Recipe>> {
+fn recipes(data: &Path, catalog: &Catalog, pip: &PipTable) -> Result<Vec<Recipe>> {
     let growth = &pip.progression;
     let mut plans = pip
         .entries
@@ -424,14 +424,14 @@ pub(super) fn compile(
     sounds: &Path,
     catalog: &Catalog,
     quick: &[String],
-) -> Result<(PipData, super::PickupSizes)> {
-    let mut pip = PipData {
+) -> Result<(PipTable, super::PickupSizes)> {
+    let mut pip = PipTable {
         bestiary: super::bestiary::compile(data, art)?,
         progression: growth(data)?,
         carried: read_curves(&data.join("carried.csv"))?,
         quests: super::quests::compile(data, sounds, catalog)?,
         physiology: physiology(&data.join("physiology.csv"))?,
-        ..PipData::default()
+        ..PipTable::default()
     };
     for (id, chance) in read::<(String, f32)>(&data.join("bullet_shields.csv"))? {
         if id.is_empty()

@@ -119,6 +119,7 @@ impl Actions<'_, '_> {
             "rooms" => {
                 let mut keys: Vec<_> = self
                     .journey
+                    .land
                     .region
                     .rooms
                     .keys()
@@ -139,7 +140,7 @@ impl Actions<'_, '_> {
                         let room = if *key == self.journey.scene.at {
                             &*self.room
                         } else {
-                            &self.journey.region.rooms[key]
+                            &self.journey.land.region.rooms[key]
                         };
                         crate::play::summon::wild::present(room, &self.journey)
                     });
@@ -155,7 +156,7 @@ impl Actions<'_, '_> {
                     let (mark, room) = if key == self.journey.scene.at {
                         ("*", &*self.room)
                     } else {
-                        (" ", &self.journey.region.rooms[&key])
+                        (" ", &self.journey.land.region.rooms[&key])
                     };
                     format!("{mark} {x:>3} {y:>3} {z:>3}  {}", room.name)
                 })

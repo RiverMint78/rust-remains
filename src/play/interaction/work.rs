@@ -290,7 +290,7 @@ impl Recovery {
     }
 
     pub(super) fn spill(self, foot: Vec2, commands: &mut Commands, tick: &mut loot::LootContext) {
-        for item in self.drops(foot, &mut tick.rolls.0) {
+        for item in self.drops(foot, &mut tick.rolls.rng()) {
             commands.spawn(item);
         }
         sound_at(&mut tick.spatial, foot, "mine_dem", 1.);

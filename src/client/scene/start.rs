@@ -1,5 +1,5 @@
 //! Both desktop entry points use the same command and prediction systems.
-use super::{coop, duo};
+use super::{coop, seat};
 use crate::play::save::CoopStart;
 use bevy::prelude::*;
 
@@ -15,7 +15,7 @@ impl Start<'_> {
     pub(super) fn install(&self, sim: &mut App) -> Result<(), String> {
         match self {
             Self::Factory => {
-                duo::enter_factory(sim)?;
+                seat::enter_factory(sim)?;
                 sim.add_plugins(coop::local_players(2));
             }
             Self::Campaign { .. } => {

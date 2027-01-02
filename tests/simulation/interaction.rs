@@ -46,7 +46,7 @@ impl Session {
         app.insert_resource(room)
             .insert_resource(journey)
             .insert_resource(loadout)
-            .insert_resource(LootRolls(fastrand::Rng::with_seed(1)))
+            .insert_resource(LootRolls::with_seed(1))
             .add_plugins(PlayPlugin);
         app.finish();
         app.cleanup();

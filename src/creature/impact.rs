@@ -37,6 +37,12 @@ impl Brain {
         true
     }
 
+    // A box transfers momentum without interrupting a clinging bite.
+    pub(crate) fn take_box_velocity(&mut self, after: Vec2) {
+        self.shove += after - self.velocity;
+        self.velocity = after;
+    }
+
     // Unit.damage rolls shok for each wound. Unit.otbros adds each impulse
     // independently, including hits which the armor absorbed completely.
     pub(crate) fn direct_hit(&mut self, health_fraction: f32, impulse: Vec2) {
@@ -154,9 +160,9 @@ fn knockback_releases_a_bite_on_either_axis_without_resetting_a_dive() {
         flight.phase = phase;
         let mut brain = Brain {
             flight: Some(flight),
-            velocity: Vec2::ONE,
             ..default()
         };
+        brain.take_box_velocity(Vec2::ONE);
         brain.direct_hit(0., impulse);
         assert!(brain.flight.unwrap().phase == next);
         assert_eq!(brain.velocity, Vec2::ONE + impulse);
@@ -503,8 +509,7 @@ impl ImpactTarget<'_> {
             speed2,
             velocity,
         );
-        self.brain.shove += after - self.brain.velocity;
-        self.brain.velocity = after;
+        self.brain.take_box_velocity(after);
         self.thrown_impact(commands, now, raw, player_throw);
     }
 
@@ -574,9 +579,7 @@ impl ImpactTarget<'_> {
         }
         let obj = self.object;
         let size = Vec2::from(obj.size);
-        let before = self.health.0;
-        let death = hit.hurt(obj, self.health, Some(self.species));
-        let injured = hit.react_to_impact(self.brain, obj, before, *self.health);
+        let (death, injured) = hit.apply_impact((obj, self.species), self.health, self.brain);
         #[cfg(feature = "client")]
         commands.write_message(hit.burst(
             (self.entity, self.center, size),

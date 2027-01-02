@@ -73,7 +73,7 @@ pub(in crate::play) fn blink<const ALICORN: bool>(
             players.get_mut(entity).unwrap();
         let pointer = tap.or(portal.pointer.0);
         let frames = stats.spells.take_port_charge();
-        if stats.health <= 0. || stats.rat_form() || story.controls(id) {
+        if !stats.active() || stats.rat_form() || story.controls(id) {
             continue;
         }
         let size = actor.standing_size(&room);

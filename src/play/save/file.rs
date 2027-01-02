@@ -406,11 +406,11 @@ fn saving_a_cleared_trial_collects_only_the_copy_until_departure() {
         // A pickup during a map fade must not start a dialogue in a scene
         // which is being discarded. A refused transfer leaves it collectible.
         if reward == "diary" {
-            world.resource_mut::<Journey>().travel =
+            world.resource_mut::<Journey>().land.travel =
                 Some((Journey::HOME.into(), LandEntry::ReturnRune));
             interaction::take_trial_drop(&mut world, reward);
             assert!(!owned(world.get::<Inventory>(actor).unwrap()));
-            world.resource_mut::<Journey>().travel = None;
+            world.resource_mut::<Journey>().land.travel = None;
 
             // A manual pickup can still be in flight when an injury sends
             // the player home, before the blackout queues the transfer.
@@ -466,7 +466,7 @@ fn random_floor_returns_to_camp_only_on_disk() {
         ));
     };
     let checkpoint = |world: &mut World, id: &str| {
-        world.resource_mut::<Journey>().travel = Some((id.into(), LandEntry::Checkpoint));
+        world.resource_mut::<Journey>().land.travel = Some((id.into(), LandEntry::Checkpoint));
         world.run_system_once(travel).unwrap();
         assert_eq!(world.resource::<Room>().region, id);
     };
@@ -476,11 +476,13 @@ fn random_floor_returns_to_camp_only_on_disk() {
     leave_stack(&mut world, 39);
     let seed = {
         let mut journey = world.resource_mut::<Journey>();
-        journey.campaign.triggers.insert("prob_buttons1".into());
-        journey.campaign.triggers.insert(format!("refill/{FIELD}"));
-        assert_eq!(journey.campaign.runs[FIELD].stage, 2);
-        journey.campaign.runs.get_mut(FIELD).unwrap().cleared = true;
-        journey.campaign.runs[FIELD].seed
+        let mut campaign = journey.campaign.write();
+        campaign.triggers.insert("prob_buttons1".into());
+        campaign.triggers.insert(format!("refill/{FIELD}"));
+        let run = campaign.runs.get_mut(FIELD).unwrap();
+        assert_eq!(run.stage, 2);
+        run.cleared = true;
+        run.seed
     };
 
     // The same slot must restore the camp whether the expedition was active
@@ -498,17 +500,12 @@ fn random_floor_returns_to_camp_only_on_disk() {
         assert_eq!(saved.world.region, Journey::HOME);
         assert!(saved.memory.routes.runs.is_empty());
         let loaded = session.resources().prepare(saved).unwrap();
-        assert_eq!(loaded.journey.campaign.expedition.as_deref(), Some(FIELD));
-        assert!(loaded.journey.visited_land(FIELD));
-        assert_eq!(loaded.journey.unlocked_stage(FIELD), Some(3));
-        assert!(loaded.journey.campaign.triggers.contains("prob_buttons1"));
-        assert!(
-            !loaded
-                .journey
-                .campaign
-                .triggers
-                .contains(&format!("refill/{FIELD}"))
-        );
+        let campaign = loaded.journey.campaign.read();
+        assert_eq!(campaign.expedition.as_deref(), Some(FIELD));
+        assert!(campaign.visited_land(FIELD));
+        assert_eq!(campaign.unlocked_stage(FIELD), Some(3));
+        assert!(campaign.triggers.contains("prob_buttons1"));
+        assert!(!campaign.triggers.contains(&format!("refill/{FIELD}")));
         let has_stack = |count| {
             loaded
                 .drops
@@ -522,15 +519,12 @@ fn random_floor_returns_to_camp_only_on_disk() {
     checkpoint(&mut world, Journey::HOME);
     check_slot(&mut world);
     checkpoint(&mut world, FIELD);
-    let journey = world.resource::<Journey>();
-    assert_eq!(journey.campaign.runs[FIELD].seed, seed);
-    assert_eq!(journey.campaign.runs[FIELD].stage, 2);
-    assert!(
-        journey
-            .campaign
-            .triggers
-            .contains(&format!("refill/{FIELD}"))
-    );
+    {
+        let campaign = world.resource::<Journey>().campaign.read();
+        assert_eq!(campaign.runs[FIELD].seed, seed);
+        assert_eq!(campaign.runs[FIELD].stage, 2);
+        assert!(campaign.triggers.contains(&format!("refill/{FIELD}")));
+    }
     assert!(
         world
             .query::<&Drop>()
@@ -548,7 +542,7 @@ fn failed_encounter_exit_keeps_the_detour_available_for_retry() {
     let (save, catalog, data, atlas) = debug::staged_fixture();
     let mut world = session_world(atlas, catalog, data, save);
     let enter = |world: &mut World, via| {
-        world.resource_mut::<Journey>().travel = Some(("random_encl".into(), via));
+        world.resource_mut::<Journey>().land.travel = Some(("random_encl".into(), via));
         world.run_system_once(travel).unwrap();
     };
     enter(&mut world, LandEntry::WorldMap);
@@ -566,7 +560,7 @@ fn failed_encounter_exit_keeps_the_detour_available_for_retry() {
     enter(&mut world, exit.clone());
     let journey = world.resource::<Journey>();
     assert_eq!(travel::encounter("random_encl", journey), "post");
-    assert!(!journey.campaign.triggers.contains("passed_post"));
+    assert!(!journey.campaign.read().triggers.contains("passed_post"));
 
     world
         .resource_mut::<Atlas>()
@@ -576,7 +570,7 @@ fn failed_encounter_exit_keeps_the_detour_available_for_retry() {
     assert_eq!(world.resource::<Room>().region, "random_encl");
     let journey = world.resource::<Journey>();
     assert_eq!(travel::encounter("random_encl", journey), "random_encl");
-    assert!(journey.campaign.triggers.contains("passed_post"));
+    assert!(journey.campaign.read().triggers.contains("passed_post"));
 }
 
 #[test]
@@ -593,7 +587,7 @@ fn map_travel_keeps_base_loot_and_releases_abandoned_floor_rolls() {
     save.world.triggers.insert(BOOK.into());
     let mut world = session_world(atlas, catalog, data, save);
     let enter = |world: &mut World, id: &str, via| {
-        world.resource_mut::<Journey>().travel = Some((id.into(), via));
+        world.resource_mut::<Journey>().land.travel = Some((id.into(), via));
         world.run_system_once(travel).unwrap();
         assert_eq!(world.resource::<Room>().region, id);
     };
@@ -606,6 +600,7 @@ fn map_travel_keeps_base_loot_and_releases_abandoned_floor_rolls() {
         *world
             .resource_mut::<Journey>()
             .campaign
+            .write()
             .book_drops
             .get_mut(BOOK)
             .unwrap() += 1;
@@ -619,19 +614,29 @@ fn map_travel_keeps_base_loot_and_releases_abandoned_floor_rolls() {
     world
         .resource_mut::<Journey>()
         .campaign
+        .write()
         .runs
         .get_mut(FIELD)
         .unwrap()
         .cleared = true;
     enter(&mut world, FIELD, LandEntry::NextFloor);
     // The collected book and the one parked in the base are still reserved.
-    assert_eq!(world.resource::<Journey>().campaign.book_drops[BOOK], 2);
+    assert_eq!(
+        world.resource::<Journey>().campaign.read().book_drops[BOOK],
+        2
+    );
     leave_book(&mut world);
     enter(&mut world, BASE, LandEntry::WorldMap);
     assert!(world.query::<&Drop>().iter(&world).any(|d| d.id == BOOK));
-    assert_eq!(world.resource::<Journey>().campaign.book_drops[BOOK], 3);
+    assert_eq!(
+        world.resource::<Journey>().campaign.read().book_drops[BOOK],
+        3
+    );
     enter(&mut world, FIELD, LandEntry::WorldMap);
-    assert_eq!(world.resource::<Journey>().campaign.book_drops[BOOK], 2);
+    assert_eq!(
+        world.resource::<Journey>().campaign.read().book_drops[BOOK],
+        2
+    );
 }
 
 #[cfg(all(test, feature = "client"))]
@@ -683,7 +688,7 @@ fn native_checkpoint_can_be_saved_and_exported_after_recovery() {
     }
     assert_eq!(
         storage.verified.len(),
-        session.journey.campaign.visited.len()
+        session.journey.campaign.read().visited.len()
     );
 }
 
