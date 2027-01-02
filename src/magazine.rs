@@ -247,7 +247,6 @@ pub(crate) mod save {
 impl Inventory {
     /// A new workshop weapon includes a full magazine. Upgrades retain
     /// the existing counter and ordinary pickups use loose ammunition.
-    #[cfg(feature = "client")]
     pub(crate) fn load_crafted_weapon(&mut self, catalog: &Catalog, data: &PipData, id: Id) {
         self.initialize_counters(catalog, data);
         if let Some(counter) = self.magazines.counters.get_mut(&id) {
@@ -588,7 +587,6 @@ impl Inventory {
 
     // One choice for the selected weapon. Nothing is transferred or played
     // until the simulation resumes and that hand actually attaches.
-    #[cfg(feature = "client")]
     pub(crate) fn choose_ammo(&mut self, catalog: &Catalog, data: &PipData, id: Id) {
         let Some(gear) = self.selected() else { return };
         self.initialize_counters(catalog, data);

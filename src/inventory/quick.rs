@@ -5,8 +5,8 @@ use crate::room::REFERENCE_HZ;
 use bevy::prelude::*;
 
 /// Resolve the source's ordered list once. Catalog IDs are sorted by name.
-#[derive(Resource)]
-pub(crate) struct QuickItems(Vec<Id>);
+#[derive(Resource, Clone)]
+pub(crate) struct QuickItems(std::sync::Arc<[Id]>);
 
 impl QuickItems {
     pub fn resolve(catalog: &Catalog, data: &PipData) -> Result<Self, String> {
@@ -22,7 +22,7 @@ impl QuickItems {
     }
 }
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub(crate) struct QuickSlot {
     index: Option<usize>,
     until: f64,
@@ -86,6 +86,7 @@ impl QuickSlot {
     }
 }
 
+#[cfg(feature = "client")]
 #[test]
 #[ignore = "requires compiled inventory"]
 fn quick_use_reveals_an_item_withdrawn_into_an_empty_bag() {

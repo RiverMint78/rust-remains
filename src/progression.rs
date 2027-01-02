@@ -255,7 +255,6 @@ impl Progress {
         }
     }
 
-    #[cfg(feature = "client")]
     pub(crate) fn skill_capacity(&self, ability: &Ability) -> u16 {
         if self.skill_visible(ability) {
             ability.limit.saturating_sub(self.points(&ability.id))
@@ -266,7 +265,6 @@ impl Progress {
 
     /// Check a whole PipBuck page before spending. The console can change the
     /// level or point balance while the player is still editing a selection.
-    #[cfg(feature = "client")]
     pub(crate) fn allocation<'a>(
         &self,
         data: &'a GrowthData,
@@ -289,7 +287,6 @@ impl Progress {
         Some(plan)
     }
 
-    #[cfg(feature = "client")]
     pub(crate) fn spend(
         &mut self,
         data: &GrowthData,
@@ -497,6 +494,7 @@ impl Curve {
 
 // Preserve the order of assignment, addition and multiplication when
 // collapsing a series of changes into one scale and offset.
+#[derive(Clone)]
 struct Modifier {
     scale: f32,
     offset: f32,
@@ -525,14 +523,14 @@ impl Modifier {
 
 // Injuries change between permanent and temporary modifiers. Armor can
 // break during a hit, so its resistance is supplied just before carried items.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Layers {
     permanent: Modifier,
     temporary: Modifier,
     carried: Modifier,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Bonuses(BTreeMap<String, Layers>);
 
 impl Bonuses {
@@ -658,7 +656,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "client")]
     #[test]
     fn allocation_rechecks_the_whole_page_before_charging_points() {
         let mut data = gun_training();

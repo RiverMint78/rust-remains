@@ -7,10 +7,12 @@ impl Inventory {
         self.vault.get(&id).copied().unwrap_or(0)
     }
 
+    #[cfg(feature = "client")]
     pub(crate) fn vault_stacks(&self) -> impl Iterator<Item = (Id, u32)> + '_ {
         self.vault.iter().map(|(&id, &n)| (id, n))
     }
 
+    #[cfg(feature = "client")]
     pub(crate) fn restore_vault(
         &mut self,
         id: Id,
@@ -34,6 +36,7 @@ impl Inventory {
 
     /// The numeric field is the desired stored total. Transfers leave gear,
     /// favorites and pickup rewards alone, even if the carried stack empties.
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn set_stored(&mut self, id: Id, desired: u32) {
         let previous = self.stored(id);
         if desired > previous {
@@ -46,6 +49,7 @@ impl Inventory {
         }
     }
 
+    #[cfg(any(feature = "physics", test))]
     fn update_vault(&mut self, id: Id, count: u32) {
         if count == 0 {
             self.vault.remove(&id);
@@ -59,6 +63,7 @@ impl Inventory {
     }
 
     /// Called only after all recipe requirements have passed.
+    #[cfg(feature = "physics")]
     pub(crate) fn spend_material(&mut self, id: Id, count: u32) {
         let shortfall = count - self.remove_up_to(id, count);
         if shortfall > 0 {
@@ -67,6 +72,7 @@ impl Inventory {
     }
 }
 
+#[cfg(feature = "physics")]
 #[test]
 fn vault_and_carried_items_share_one_limit_even_on_withdrawal() {
     let c = Catalog::fixture(&[("caps", Role::Stack)]);

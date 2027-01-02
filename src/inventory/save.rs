@@ -4,7 +4,7 @@ use super::*;
 use crate::magazine::save::LoadSave;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ItemKey {
     kind: Kind,
     name: Box<str>,

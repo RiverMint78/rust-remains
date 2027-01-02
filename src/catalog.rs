@@ -1,5 +1,4 @@
 //! Stable names at content boundaries, compact references inside one loaded catalog.
-use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -82,8 +81,10 @@ impl Id {
     }
 }
 
-#[derive(Resource, Debug, PartialEq)]
-pub struct Catalog {
+pub type Catalog = crate::content::Table<CatalogData>;
+
+#[derive(Debug, PartialEq)]
+pub struct CatalogData {
     entries: Vec<Definition>,
     ids: Vec<Id>,
 }
@@ -138,7 +139,7 @@ impl Catalog {
             }
             ids.push(Id { row, base });
         }
-        let result = Self { entries, ids };
+        let result = Self::from(CatalogData { entries, ids });
         for entry in &result.entries {
             let name = &entry.name;
             let linked = match entry.role {

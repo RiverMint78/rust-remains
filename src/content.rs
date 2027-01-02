@@ -15,7 +15,53 @@ use std::{
     collections::BTreeMap,
     io::{self, ErrorKind},
     path::Path,
+    sync::Arc,
 };
+
+/// Compiled game data is published once. Each simulation World owns a
+/// handle, so looking up a rule never requires borrowing the active room.
+#[derive(bevy::prelude::Resource, Debug, Default, PartialEq)]
+pub struct Table<T> {
+    inner: Arc<T>,
+}
+
+impl<T> From<T> for Table<T> {
+    fn from(value: T) -> Self {
+        Self {
+            inner: Arc::new(value),
+        }
+    }
+}
+
+impl<T> Clone for Table<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Table<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Table<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        T::deserialize(de).map(Self::from)
+    }
+}
+
+// Fixtures can customize a table before the first room takes a shared handle.
+#[cfg(test)]
+impl<T> std::ops::DerefMut for Table<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::get_mut(&mut self.inner).expect("fixture table already shared")
+    }
+}
 
 // Packed entries, Postcard directory, then CRC32 + directory size + signature.
 // Offsets are 64-bit so adding regions does not impose a 4 GiB archive limit.
@@ -43,7 +89,7 @@ pub(crate) const STREAMED: bool = cfg!(target_arch = "wasm32");
 
 pub struct Pack {
     file: PackReader,
-    entries: std::sync::Arc<Index>,
+    entries: Arc<Index>,
 }
 
 fn invalid(reason: impl Into<String>) -> io::Error {

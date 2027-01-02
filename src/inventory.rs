@@ -6,11 +6,10 @@ use crate::pip_data::PipData;
 use bevy::prelude::*;
 use std::{collections::BTreeMap, time::Duration};
 
-#[cfg(feature = "client")]
+#[cfg(feature = "physics")]
 pub(crate) mod quick;
 #[cfg(feature = "client")]
 mod save;
-#[cfg(feature = "client")]
 mod vault;
 #[cfg(feature = "client")]
 pub(crate) use save::{InventorySave, ItemKey};
@@ -102,13 +101,11 @@ impl Switch {
 }
 
 #[derive(Component, Default, Debug, Clone)]
-#[cfg_attr(feature = "client", require(quick::QuickSlot))]
+#[cfg_attr(feature = "physics", require(quick::QuickSlot))]
 pub struct Inventory {
     form: Form,
-    #[cfg(feature = "client")]
     paint: Option<Id>,
     quantities: BTreeMap<Id, u32>,
-    #[cfg(feature = "client")]
     vault: BTreeMap<Id, u32>,
     recent: BTreeMap<Id, (Mark, Duration)>,
     #[cfg(feature = "physics")]
@@ -135,7 +132,7 @@ impl Inventory {
         self.gear.get(&id).map_or(0, |owned| owned.armor_level)
     }
 
-    #[cfg(feature = "client")]
+    #[cfg(feature = "physics")]
     pub(crate) fn upgrade_armor(&mut self, id: Id) -> bool {
         let Some(owned) = self.gear.get_mut(&id) else {
             return false;
@@ -169,10 +166,7 @@ impl Inventory {
     }
 
     fn disarm(&mut self) {
-        #[cfg(feature = "client")]
-        {
-            self.paint = None;
-        }
+        self.paint = None;
         self.held = None;
         self.switching = None;
         #[cfg(feature = "physics")]
@@ -434,7 +428,7 @@ impl Inventory {
 
     /// Match total recovery to the uncovered deficit. Once healing in progress
     /// covers it, match only the immediate dose to the current wound.
-    #[cfg(any(feature = "client", all(feature = "physics", test)))]
+    #[cfg(feature = "physics")]
     pub(crate) fn healing_item(
         &self,
         catalog: &Catalog,
@@ -533,7 +527,6 @@ impl Inventory {
             // Invent.minusItem leaves the favorite in place. An empty stack
             // cannot be activated until the same item is collected again.
             self.quantities.remove(&id);
-            #[cfg(feature = "client")]
             if self.paint == Some(id) {
                 self.paint = None;
             }
@@ -543,11 +536,7 @@ impl Inventory {
     }
 
     pub(crate) fn stack_space(&self, id: Id) -> u32 {
-        #[cfg(feature = "client")]
-        let total = self.materials(id);
-        #[cfg(not(feature = "client"))]
-        let total = self.quantity(id);
-        MAX_STACK - total
+        MAX_STACK - self.materials(id)
     }
 
     pub(crate) fn add_stack(&mut self, id: Id, amount: u32) {
@@ -609,7 +598,7 @@ impl Inventory {
     }
 
     /// The same equipped spell appears as a book in Items and a cast in Weapons.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "physics")]
     pub(crate) fn spell_item(&self) -> Option<Id> {
         self.gear.get(&self.spell()?)?.item
     }
@@ -750,7 +739,7 @@ impl Inventory {
         self.switching.is_some()
     }
 
-    #[cfg(feature = "client")]
+    #[cfg(feature = "physics")]
     pub(crate) fn upgrade_weapon(&mut self, catalog: &Catalog, id: Id, variant: Id) -> bool {
         if catalog.get(id).role != Role::Equipment
             || catalog.get(id).variant != 0
@@ -842,7 +831,6 @@ impl Inventory {
             && !self.is_switching()
         {
             // Flash keeps the spray can in currentWeapon too.
-            #[cfg(feature = "client")]
             if self.paint.is_some() {
                 return Ok(());
             }
@@ -1015,16 +1003,13 @@ impl Inventory {
 
     #[cfg(feature = "physics")]
     pub(crate) fn stow(&mut self) {
-        #[cfg(feature = "client")]
-        {
-            self.paint = None;
-        }
+        self.paint = None;
         if self.selected().is_some() {
             self.retarget_switch(None);
         }
     }
 
-    #[cfg(feature = "client")]
+    #[cfg(feature = "physics")]
     pub(crate) fn equip_paint(&mut self, id: Id) {
         if self.quantity(id) > 0 && matches!(self.form, Form::Normal) {
             self.begin_switch(None);
@@ -1037,7 +1022,7 @@ impl Inventory {
         self.paint
     }
 
-    #[cfg(feature = "client")]
+    #[cfg(feature = "physics")]
     pub(crate) fn active_paint(&self) -> Option<Id> {
         self.paint.filter(|_| !self.is_switching())
     }
@@ -1065,10 +1050,7 @@ impl Inventory {
         if self.switching.as_ref().map_or(self.held, |s| s.target) != target {
             self.cancel_ammo_choice();
         }
-        #[cfg(feature = "client")]
-        {
-            self.paint = None;
-        }
+        self.paint = None;
         self.switching = Some(Switch {
             target,
             elapsed: Duration::ZERO,
