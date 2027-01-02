@@ -10,7 +10,7 @@ mod trials;
 pub(crate) use trials::trial_gallery;
 pub use trials::{Trial, TrialPlan, Wave, WaveClock, WaveMember};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Run {
     pub seed: u64,
     pub stage: u8,

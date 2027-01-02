@@ -25,7 +25,7 @@ pub(crate) fn tint(name: &str) -> [f64; 3] {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Tile {
     pub solid: bool,
     /// Light absorption per ray sample. A closed door can transmit light.
@@ -94,7 +94,7 @@ pub enum DeviceKind {
     ControlBeam,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Device {
     pub kind: DeviceKind,
     pub faction: i32,
@@ -107,7 +107,7 @@ pub struct Device {
     pub rank: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Reinforcement {
     pub family: String,
     /// The quota is shared by all entry points in a room.
@@ -122,19 +122,19 @@ pub struct Reinforcement {
     pub difficulty: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TerrainEffect {
     pub radius: f32,
     pub damage: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Pulse {
     pub period: NonZeroU16,
     pub phase: u16,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hazard {
     pub pulse: Option<Pulse>,
     pub damage: f32,
@@ -170,7 +170,7 @@ pub enum AreaGroup {
     Necromancer,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum AreaVisual {
     #[serde(rename = "lift")]
     Lift,
@@ -181,7 +181,7 @@ pub enum AreaVisual {
     Jump,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum AreaEmitter {
     Lift,
@@ -191,7 +191,7 @@ pub enum AreaEmitter {
     Poison,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum SwitchLink {
     Toggle(Vec<usize>),
     Open(Vec<usize>),
@@ -205,7 +205,7 @@ pub enum SwitchLink {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedAttempts(pub(super) u16);
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Lock {
     pub level: i32,
     /// The rolled level survives opening or jamming the lock.
@@ -228,7 +228,7 @@ pub struct Lock {
 
 /// An extra interaction before the lock. The room pack carries the authoring
 /// rule only. A visit rolls it once and keeps the result after deactivation.
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Trap {
     pub base: u8,
     pub fixed: bool,

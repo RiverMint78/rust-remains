@@ -49,6 +49,7 @@ pub(crate) struct Stats {
     pub vulnerability: f32,
 }
 
+#[derive(Clone)]
 pub(crate) struct Roster {
     pub(crate) selected: Option<Kind>,
     suspended: Option<Kind>,

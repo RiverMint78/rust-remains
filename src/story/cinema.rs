@@ -6,6 +6,7 @@ use super::{
 };
 use bevy::prelude::MouseButton;
 
+#[derive(Clone)]
 pub(super) struct Playback {
     pub clip: SceneClip,
     pub held_ticks: usize,

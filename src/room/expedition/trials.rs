@@ -2,7 +2,7 @@
 //! draw at floor creation so a completed goal never reshuffles an active floor.
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Trial {
     pub id: String,
     /// Land.newRandomProb uses the combat entrance for type 2 trials.
@@ -26,14 +26,14 @@ pub struct Trial {
     pub wave_clock: Option<WaveClock>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Wave {
     /// Time before another wave may arrive with survivors still in the room.
     pub seconds: Option<u16>,
     pub members: Vec<WaveMember>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WaveMember {
     pub id: String,
     pub hero: u8,
@@ -76,7 +76,7 @@ impl WaveMember {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WaveClock {
     pub next: usize,
     pub remaining: f32,

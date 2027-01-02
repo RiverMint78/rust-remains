@@ -114,7 +114,7 @@ impl RoomContacts {
 
 /// Draw and pick raised objects in the same order. Compact ranks bound
 /// precision costs even if two objects trade places indefinitely.
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct Depth(pub usize);
 
 type Pending = Or<(With<CheckOverlap>, With<Separating>)>;

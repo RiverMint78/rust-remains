@@ -18,7 +18,7 @@ pub(super) enum Order {
     },
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Button {
     frames: f32,
 }

@@ -6,7 +6,7 @@ use crate::{
     pip_data::Entry,
 };
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Load {
     mass: [f32; 5],
     pub(super) burden: u8,

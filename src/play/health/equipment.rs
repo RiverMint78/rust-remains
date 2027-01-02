@@ -1,6 +1,7 @@
 //! UnitPlayer.armorAbil and the two safeguards checked by UnitPlayer.die.
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct ArmorPower {
     id: crate::catalog::Id,
     effect: String,
@@ -10,7 +11,7 @@ pub(super) struct ArmorPower {
 
 // HP changes immediately. The matching effect and notice are committed
 // once at the end of the step, even when several hits landed together.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Rescue {
     pub(super) last_chance: bool,
     reanimated: f32,

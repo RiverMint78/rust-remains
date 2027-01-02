@@ -2,6 +2,7 @@
 //! or finishing a U command does not immediately move that point.
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct Station {
     center: Vec2,
     perch: Option<Entity>,

@@ -105,7 +105,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Captive {
     pub variant: u8,
     pub cage: u8,
@@ -124,7 +124,7 @@ impl DeviceKind {
 
 /// A switch can be struck without having health, collision or a targeting roll.
 #[cfg_attr(feature = "physics", derive(bevy::prelude::Component))]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct ImpactSwitch {
     pub damage_type: Option<u8>,
 }
@@ -142,7 +142,7 @@ impl TurretSweep {
 /// Authored selection frames. The last one is reserved for scripted rooms.
 pub const TURRET_PROFILES: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 10];
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct TurretMount {
     /// Authored frame number. Omitted profiles roll by location difficulty.
     pub variant: Option<u8>,
@@ -164,7 +164,7 @@ pub struct TurretMount {
 
 /// Wave occupants are generated for the current attempt. Their ownership
 /// matters for allegiance and cleanup, but is never serialized.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WaveOrigin {
     Trial,
     Conjured {
@@ -183,7 +183,7 @@ pub struct Brood {
     pub(crate) wait: Option<u8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ActorSpec {
     /// Identity within a running room. Replacing a dead occupant starts a new life.
     #[serde(skip)]
@@ -244,7 +244,7 @@ pub struct ActorSpec {
     pub equipped: Option<LootSpec>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct PathMotion {
     pub delta: [f32; 2],
     pub travel: f32,
@@ -254,7 +254,7 @@ pub struct PathMotion {
 
 /// Area effects are independent: a portal can be hidden, and a particle
 /// emitter needs neither a visible column nor a gravity change.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AreaSpec {
     /// Unqualified areas react to the player alone.
     pub unit_group: Option<AreaGroup>,
@@ -268,7 +268,7 @@ pub struct AreaSpec {
 }
 
 /// Absent slots keep stable indices for scripts and the transfer journal.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum BodyPlacement {
     #[default]
     Original,
@@ -284,13 +284,13 @@ pub enum BodyPlacement {
 /// Solid parts above the authored seat or shelf. The original box still
 /// sets the pivot, displacement, and interaction height. Points are Y-up
 /// in tiles about that pivot, grouped by contiguous parts of the outline.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Overhang {
     pub parts: Vec<Box<[[f32; 2]]>>,
     pub area: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Object {
     pub actor: Option<ActorSpec>,
     pub path: Option<PathMotion>,
@@ -666,7 +666,7 @@ impl Object {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum ContainerPool {
     Case,
@@ -700,7 +700,7 @@ pub enum ContainerPool {
     Speclp,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GearChoice {
     pub chance: f32,
     pub difficulty: f32,
@@ -708,7 +708,7 @@ pub struct GearChoice {
     pub elite: Option<EliteGear>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct EliteGear {
     pub chance: f32,
     /// The unique model can have its own floor outline.
@@ -901,7 +901,7 @@ impl Region {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LootSpec {
     pub origin: LootOrigin,
     pub kind: crate::catalog::Kind,
@@ -914,7 +914,7 @@ pub struct LootSpec {
 
 /// Only a live floor item holds a claim. Taking it into inventory
 /// consumes the claim, so a later manual discard cannot recreate it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub enum LootOrigin {
     #[default]
     Ordinary,
@@ -935,7 +935,7 @@ pub fn loot_art_name(id: &str, variant: u8) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum Quantity {
     /// Stack size for items, condition tier for weapons and armor.
     Fixed(u32),

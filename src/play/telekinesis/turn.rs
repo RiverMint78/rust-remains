@@ -78,6 +78,7 @@ impl Grip {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Turn {
     entity: Entity,
     grip: Grip,
