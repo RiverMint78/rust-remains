@@ -145,14 +145,12 @@ try {
 
     $checks = [IO.Directory]::CreateDirectory((Join-Path $root '.build/temp')).FullName
     $notices = 'LICENSE.txt', 'CREDITS.txt', 'THIRD_PARTY_NOTICES.txt'
-    $manual = 'Rust-Remains-Manual.pdf'
-    $files = @('rust-remains.exe', $manual) + $notices + @($packs | ForEach-Object { "data/$_" })
+    $files = @('rust-remains.exe') + $notices + @($packs | ForEach-Object { "data/$_" })
     $stage = (New-Item -ItemType Directory -Path (Join-Path $checks "staging-$([guid]::NewGuid())")).FullName
     $data = Join-Path $stage 'data'
     $play = (Resolve-Path -LiteralPath '.build/play').Path
     New-Item -ItemType Directory -Path (Join-Path $data 'lang') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $target 'release/rust-remains.exe') -Destination $stage
-    Copy-Item -LiteralPath (Join-Path $root $manual) -Destination $stage
     if (Test-Path -LiteralPath '.build/README.txt' -PathType Leaf) {
         $files += 'README.txt'
         $readme = @("Rust Remains  |  v$version", '') + (Get-Content -LiteralPath '.build/README.txt')

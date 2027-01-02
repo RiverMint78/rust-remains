@@ -4,11 +4,11 @@ Rust Remains 是《FoE Remains》的非官方重制版。项目用 Rust 和 Bevy
 
 游戏支持简体中文、英语和俄语。游戏可以独立运行。GitHub Releases 提供 64 位 Windows 版。
 
-[下载 Windows 版](https://github.com/RiverMint78/rust-remains/releases) · [在线体验](https://remains.pone.quest/) · [玩家手册（PDF）](Rust-Remains-Manual.pdf) · [反馈问题](https://github.com/RiverMint78/rust-remains/issues) · [致谢](#致谢)
+[下载 Windows 版](https://github.com/RiverMint78/rust-remains/releases) · [在线体验](https://remains.pone.quest/) · [反馈问题](https://github.com/RiverMint78/rust-remains/issues) · [致谢](#致谢)
 
 **Windows 版**解压后双击 `rust-remains.exe` 即可开始游戏。请把 `data` 文件夹留在程序旁边。首次运行时，游戏会在同一目录创建 `user` 文件夹，保存进度和设置。若想用本机的 Steam 安装目录构建 Windows 版，见[构建与校验说明](tools/README.md)。
 
-如果想让目录更整洁，可以删除游戏根目录里的 PDF 手册和 TXT 文件。转发游戏时请保留原压缩包里的许可声明和署名信息。
+如果想让目录更整洁，可以删除游戏根目录里的 TXT 文件。转发游戏时请保留原压缩包里的许可声明和署名信息。
 
 [网页体验版](https://remains.pone.quest)可在支持 WebGPU 的 64 位浏览器中直接游玩。游戏会按需下载资源，也可以在首页提前下载。如果想自己编译网页版，可以参考仓库里的[示例网站](web/)。
 
