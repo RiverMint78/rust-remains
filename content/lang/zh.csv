@@ -555,11 +555,11 @@ info,noMedic,暂时不需要@1
 info,noMoney,还差@1个瓶盖
 info,noOd,行动点不足
 info,noOutLoc,战斗中无法离开此房间
-info,coopItem,只有房主能使用这件物品。
-info,coopStory,只有房主能推进剧情。
-info,coopFirst,等房主先进入这个房间。
-info,coopFloor,只有房主能带队前往下一层。
-info,coopTravel,只能前往已解锁的营地或房主所在的地图。
+info,coopItem,只有房主能使用这件物品
+info,coopStory,只有房主能推进剧情
+info,coopFirst,等房主先进入这个房间
+info,coopFloor,只有房主能带队前往下一层
+info,coopTravel,只能前往已解锁的营地或房主所在的地图
 info,noPerk,没有效果……
 info,noPetCall,这里无法召唤伙伴
 info,noPetFollow,伙伴不会跟你去那里
